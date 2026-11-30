@@ -1,0 +1,86 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://green-proof.local/schemas/common.schema.json",
+  "title": "Green Proof Common Definitions",
+  "$defs": {
+    "sha256": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "isoDateTime": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "nonEmptyString": {
+      "type": "string",
+      "minLength": 1
+    },
+    "coverageMode": {
+      "type": "string",
+      "enum": ["ui", "fullstack"]
+    },
+    "runMode": {
+      "type": "string",
+      "enum": ["explore", "verify", "regress", "sandbox"]
+    },
+    "runPhase": {
+      "type": "string",
+      "enum": [
+        "planned",
+        "authorized",
+        "preflight",
+        "setup",
+        "executing",
+        "cleanup",
+        "finalized"
+      ]
+    },
+    "assertionStatus": {
+      "type": "string",
+      "enum": ["PASS", "FAIL", "BLOCKED", "UNVERIFIED", "NOT_RUN"]
+    },
+    "overallVerdict": {
+      "type": "string",
+      "enum": ["PASS", "FAIL", "BLOCKED", "INCOMPLETE", "NOT_RUN"]
+    },
+    "triageCategory": {
+      "type": "string",
+      "enum": ["none", "environment", "product", "automation", "unknown"]
+    },
+    "groundingMode": {
+      "type": "string",
+      "enum": ["tier1_semantic", "tier2_scoped_dom", "tier3_som_visual"]
+    },
+    "controlType": {
+      "type": "string",
+      "enum": [
+        "button",
+        "icon_button",
+        "input",
+        "select",
+        "tree_node",
+        "tree_toggle",
+        "panel",
+        "toast",
+        "table",
+        "text"
+      ]
+    },
+    "locatorSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["strategy"],
+      "properties": {
+        "strategy": {
+          "type": "string",
+          "enum": ["testid", "role", "label", "text", "scoped_css"]
+        },
+        "value": { "type": "string", "minLength": 1 },
+        "role": { "type": "string", "minLength": 1 },
+        "name": { "type": "string", "minLength": 1 },
+        "exact": { "type": "boolean" },
+        "audited_legacy_reason": { "type": "string" }
+      }
+    }
+  }
+}

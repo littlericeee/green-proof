@@ -1,0 +1,90 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://green-proof.local/schemas/run-plan.schema.json",
+  "title": "Green Proof Hash-Bound Run Plan",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "contract_version",
+    "plan_id",
+    "mode",
+    "scenario_ref",
+    "map_ref",
+    "target",
+    "account_alias",
+    "run_marker",
+    "browser_controller",
+    "allowed_writes",
+    "allowed_recipes",
+    "cleanup_authorized",
+    "evidence_dir",
+    "authorization"
+  ],
+  "properties": {
+    "contract_version": { "type": "string", "const": "1.0.0" },
+    "plan_id": { "type": "string", "pattern": "^PLAN-[A-Z0-9_-]{4,48}$" },
+    "mode": { "$ref": "common.schema.json#/$defs/runMode" },
+    "scenario_ref": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["scenario_id", "version", "scenario_sha256"],
+      "properties": {
+        "scenario_id": { "type": "string", "minLength": 1 },
+        "version": { "type": "integer", "minimum": 1 },
+        "scenario_sha256": { "$ref": "common.schema.json#/$defs/sha256" }
+      }
+    },
+    "map_ref": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["map_id", "version", "map_sha256"],
+      "properties": {
+        "map_id": { "type": "string", "minLength": 1 },
+        "version": { "type": "integer", "minimum": 1 },
+        "map_sha256": { "$ref": "common.schema.json#/$defs/sha256" }
+      }
+    },
+    "target": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["base_url", "environment_alias", "build_id"],
+      "properties": {
+        "base_url": { "type": "string", "format": "uri" },
+        "environment_alias": { "type": "string", "minLength": 1 },
+        "build_id": { "type": "string", "minLength": 1 }
+      }
+    },
+    "account_alias": { "type": "string", "minLength": 1 },
+    "run_marker": { "type": "string", "pattern": "^[A-Za-z0-9_-]{6,64}$" },
+    "browser_controller": {
+      "type": "string",
+      "enum": ["playwright", "playwright_with_som"]
+    },
+    "allowed_writes": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "allowed_recipes": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "cleanup_authorized": { "type": "boolean" },
+    "evidence_dir": { "type": "string", "minLength": 1 },
+    "plan_sha256": { "$ref": "common.schema.json#/$defs/sha256" },
+    "authorization": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["approved", "scope_mode"],
+      "properties": {
+        "approved": { "type": "boolean" },
+        "approver": { "type": "string" },
+        "approved_at": { "$ref": "common.schema.json#/$defs/isoDateTime" },
+        "expires_at": { "$ref": "common.schema.json#/$defs/isoDateTime" },
+        "scope_mode": {
+          "type": "string",
+          "enum": ["per_run", "sandbox_fixed", "readonly_session"]
+        }
+      }
+    }
+  }
+}

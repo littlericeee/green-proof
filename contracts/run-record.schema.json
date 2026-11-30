@@ -1,0 +1,231 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://green-proof.local/schemas/run-record.schema.json",
+  "title": "Green Proof Canonical Run Record",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "contract_version",
+    "run_id",
+    "attempt_id",
+    "plan_id",
+    "plan_sha256",
+    "scenario_id",
+    "scenario_version",
+    "scenario_sha256",
+    "map_id",
+    "map_version",
+    "map_sha256",
+    "coverage_mode",
+    "phase",
+    "started_at",
+    "write_intents",
+    "steps",
+    "assertions",
+    "cleanup_result",
+    "tamper_checks",
+    "triage",
+    "testability_debt",
+    "overall_verdict",
+    "release_gate_eligible"
+  ],
+  "properties": {
+    "contract_version": { "type": "string", "const": "1.0.0" },
+    "run_id": { "type": "string", "minLength": 1 },
+    "attempt_id": { "type": "string", "minLength": 1 },
+    "plan_id": { "type": "string", "minLength": 1 },
+    "plan_sha256": { "$ref": "common.schema.json#/$defs/sha256" },
+    "scenario_id": { "type": "string", "minLength": 1 },
+    "scenario_version": { "type": "integer", "minimum": 1 },
+    "scenario_sha256": { "$ref": "common.schema.json#/$defs/sha256" },
+    "map_id": { "type": "string", "minLength": 1 },
+    "map_version": { "type": "integer", "minimum": 1 },
+    "map_sha256": { "$ref": "common.schema.json#/$defs/sha256" },
+    "coverage_mode": { "$ref": "common.schema.json#/$defs/coverageMode" },
+    "target_url": { "type": "string" },
+    "build_id": { "type": "string" },
+    "run_marker": { "type": "string" },
+    "phase": { "$ref": "common.schema.json#/$defs/runPhase" },
+    "started_at": { "$ref": "common.schema.json#/$defs/isoDateTime" },
+    "finished_at": { "$ref": "common.schema.json#/$defs/isoDateTime" },
+    "stop_reason": { "type": "string" },
+    "model_calls_count": { "type": "integer", "minimum": 0 },
+    "same_flow_vars": { "type": "object" },
+    "console_errors": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "write_intents": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["intent_id", "step_id", "record_key", "status", "created_at"],
+        "properties": {
+          "intent_id": { "type": "string" },
+          "step_id": { "type": "string" },
+          "record_key": { "type": "string" },
+          "status": {
+            "type": "string",
+            "enum": [
+              "pending",
+              "committed",
+              "submit_outcome_unknown",
+              "reconciled_exists",
+              "reconciled_absent"
+            ]
+          },
+          "created_at": { "$ref": "common.schema.json#/$defs/isoDateTime" },
+          "updated_at": { "$ref": "common.schema.json#/$defs/isoDateTime" },
+          "reconciliation_note": { "type": "string" }
+        }
+      }
+    },
+    "steps": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["step_id", "action", "status", "must_use_ui_verified", "duration_ms"],
+        "properties": {
+          "step_id": { "type": "string" },
+          "action": { "type": "string" },
+          "control_id": { "type": "string" },
+          "node_id": { "type": "string" },
+          "status": { "$ref": "common.schema.json#/$defs/assertionStatus" },
+          "must_use_ui_verified": { "type": "boolean" },
+          "grounding_mode": { "$ref": "common.schema.json#/$defs/groundingMode" },
+          "duration_ms": { "type": "number", "minimum": 0 },
+          "screenshot_path": { "type": "string" },
+          "screenshot_sha256": { "$ref": "common.schema.json#/$defs/sha256" },
+          "error": { "type": "string" },
+          "som_trace": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["mark_id", "candidates_count", "annotated_image_path", "annotated_image_sha256", "resolver_source"],
+            "properties": {
+              "mark_id": { "type": "integer", "minimum": 1 },
+              "candidates_count": { "type": "integer", "minimum": 1 },
+              "annotated_image_path": { "type": "string" },
+              "annotated_image_sha256": { "$ref": "common.schema.json#/$defs/sha256" },
+              "resolver_source": { "type": "string" },
+              "selected_bbox": { "type": "object" },
+              "selected_node_id": { "type": "string" }
+            }
+          },
+          "network_events": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "watch_id": { "type": "string" },
+                "method": { "type": "string" },
+                "url": { "type": "string" },
+                "status": { "type": "integer" },
+                "extracted_vars": { "type": "object" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "assertions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["assertion_id", "channel", "mandatory", "status"],
+        "properties": {
+          "assertion_id": { "type": "string" },
+          "channel": { "type": "string", "enum": ["ui", "network", "backend"] },
+          "mandatory": { "type": "boolean" },
+          "status": { "$ref": "common.schema.json#/$defs/assertionStatus" },
+          "expected": {},
+          "actual": {},
+          "same_flow_key": { "type": "string" },
+          "reason": { "type": "string" },
+          "evidence_refs": {
+            "type": "array",
+            "items": { "type": "string" }
+          }
+        }
+      }
+    },
+    "cleanup_result": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["required", "executed", "status"],
+      "properties": {
+        "required": { "type": "boolean" },
+        "executed": { "type": "boolean" },
+        "status": { "type": "string", "enum": ["PASS", "FAIL", "BLOCKED", "SKIPPED"] },
+        "cleaned_records": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "note": { "type": "string" }
+      }
+    },
+    "tamper_checks": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "scenario_hash_valid",
+        "ui_steps_verified",
+        "same_flow_correlation_valid",
+        "unauthorized_writes_detected"
+      ],
+      "properties": {
+        "scenario_hash_valid": { "type": "boolean" },
+        "ui_steps_verified": { "type": "boolean" },
+        "same_flow_correlation_valid": { "type": "boolean" },
+        "unauthorized_writes_detected": { "type": "boolean" },
+        "details": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    },
+    "triage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["category", "summary"],
+      "properties": {
+        "category": { "$ref": "common.schema.json#/$defs/triageCategory" },
+        "summary": { "type": "string" },
+        "signals": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    },
+    "testability_debt": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["control_id", "route", "reason", "recommendation"],
+        "properties": {
+          "control_id": { "type": "string" },
+          "route": { "type": "string" },
+          "node_id": { "type": "string" },
+          "reason": {
+            "type": "string",
+            "enum": [
+              "som_visual_fallback_used",
+              "zero_locator_match",
+              "ambiguous_multi_match",
+              "missing_accessible_name"
+            ]
+          },
+          "candidates_count": { "type": "integer" },
+          "dom_snippet": { "type": "string" },
+          "screenshot_path": { "type": "string" },
+          "recommendation": { "type": "string" }
+        }
+      }
+    },
+    "overall_verdict": { "$ref": "common.schema.json#/$defs/overallVerdict" },
+    "release_gate_eligible": { "type": "boolean" }
+  }
+}

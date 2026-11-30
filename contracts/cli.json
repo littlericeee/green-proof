@@ -1,0 +1,72 @@
+{
+  "contract_version": "1.0.0",
+  "cli_entrypoint": "green-proof",
+  "exit_codes": {
+    "0": "success",
+    "2": "invalid_arguments",
+    "10": "contract_or_semantic_validation_failed",
+    "11": "policy_or_tamper_or_authorization_blocked",
+    "12": "execution_or_integrity_or_correlation_failed",
+    "13": "optional_capability_missing",
+    "14": "sanitization_violation"
+  },
+  "commands": {
+    "doctor": {
+      "summary": "Check Node >=22.5, node:sqlite FTS5, Playwright Chromium availability, and contracts integrity."
+    },
+    "init": {
+      "summary": "Initialize an external workspace directory with SQLite + FTS5 ledger and artifact folders."
+    },
+    "validate": {
+      "summary": "Validate a JSON contract against Draft 2020-12 JSON Schema and semantic anti-tamper invariants."
+    },
+    "spec": {
+      "subcommands": ["seal", "verify-seal", "list"],
+      "summary": "Seal immutable Scenario contracts with canonical SHA-256 digest and verify tamper resistance."
+    },
+    "map": {
+      "subcommands": ["register", "list"],
+      "summary": "Register versioned ControlMap files into the external workspace ledger."
+    },
+    "plan": {
+      "subcommands": ["create", "approve", "show"],
+      "summary": "Create and hash-bind an executable RunPlan; approve explicitly before write-capable runs."
+    },
+    "som": {
+      "subcommands": ["capture"],
+      "summary": "Capture a Set-of-Mark numbered overlay screenshot and candidate manifest for complex legacy UI controls."
+    },
+    "run": {
+      "subcommands": ["exec", "reconcile", "show"],
+      "summary": "Execute an approved RunPlan with deterministic Playwright + Set-of-Mark fallback, or reconcile crash side effects."
+    },
+    "repair": {
+      "subcommands": ["propose", "verify", "promote", "list"],
+      "summary": "Propose locator-only ControlMap repairs, run positive/negative verification, and promote after approval."
+    },
+    "pitfall": {
+      "subcommands": ["add", "query", "retire"],
+      "summary": "Manage SQLite + FTS5 pitfall ledger with exact filtering, full-text recall, and staleness retirement."
+    },
+    "select": {
+      "summary": "Select minimal impacted scenarios from git diff with explicit rationale and uncovered-file warnings."
+    },
+    "report": {
+      "subcommands": ["generate"],
+      "summary": "Generate canonical Markdown report, single-file offline HTML report, Bug ledger, and Testability Debt report."
+    },
+    "eval": {
+      "subcommands": ["run"],
+      "summary": "Run the offline Rule-Builder condition tree benchmark (dev + holdout, tamper checks, SoM fallback, repair verification)."
+    },
+    "hook": {
+      "summary": "Emit lightweight 7-event lifecycle guardrails for Codex and Claude Code."
+    },
+    "install-hooks": {
+      "summary": "Install absolute-path lifecycle hooks into Codex or Claude Code configuration."
+    },
+    "sanitize-check": {
+      "summary": "Scan target directory for secrets, intranet IPs, personal paths, and sensitive filenames."
+    }
+  }
+}

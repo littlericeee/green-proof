@@ -1,0 +1,67 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://green-proof.local/schemas/repair-proposal.schema.json",
+  "title": "Green Proof Locator-Only Repair Proposal",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "contract_version",
+    "proposal_id",
+    "source_run_id",
+    "scenario_id",
+    "scenario_version",
+    "scenario_sha256",
+    "map_id",
+    "base_map_version",
+    "target_control_id",
+    "patch_kind",
+    "before_locator",
+    "after_locator",
+    "rationale",
+    "same_node_proof",
+    "approval"
+  ],
+  "properties": {
+    "contract_version": { "type": "string", "const": "1.0.0" },
+    "proposal_id": { "type": "string", "pattern": "^REP-[A-Z0-9_-]{4,48}$" },
+    "source_run_id": { "type": "string", "minLength": 1 },
+    "scenario_id": { "type": "string", "minLength": 1 },
+    "scenario_version": { "type": "integer", "minimum": 1 },
+    "scenario_sha256": { "$ref": "common.schema.json#/$defs/sha256" },
+    "map_id": { "type": "string", "minLength": 1 },
+    "base_map_version": { "type": "integer", "minimum": 1 },
+    "target_control_id": { "type": "string", "minLength": 1 },
+    "patch_kind": { "type": "string", "const": "locator_binding_replace" },
+    "before_locator": { "$ref": "common.schema.json#/$defs/locatorSpec" },
+    "after_locator": { "$ref": "common.schema.json#/$defs/locatorSpec" },
+    "rationale": { "type": "string", "minLength": 1 },
+    "same_node_proof": { "type": "string", "minLength": 1 },
+    "verification": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["benign_drift_pass", "drift_plus_bug_fail", "evidence_runs"],
+      "properties": {
+        "benign_drift_pass": { "type": "boolean" },
+        "drift_plus_bug_fail": { "type": "boolean" },
+        "evidence_runs": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    },
+    "approval": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status"],
+      "properties": {
+        "status": {
+          "type": "string",
+          "enum": ["proposed", "approved", "rejected", "promoted"]
+        },
+        "reviewer": { "type": "string" },
+        "reviewed_at": { "$ref": "common.schema.json#/$defs/isoDateTime" },
+        "promoted_map_version": { "type": "integer", "minimum": 2 }
+      }
+    }
+  }
+}

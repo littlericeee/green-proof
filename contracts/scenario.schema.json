@@ -1,0 +1,168 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://green-proof.local/schemas/scenario.schema.json",
+  "title": "Green Proof Immutable Scenario Contract",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "contract_version",
+    "scenario_id",
+    "version",
+    "title",
+    "business_intent",
+    "coverage_mode",
+    "route",
+    "preconditions",
+    "sut_steps",
+    "assertions",
+    "cleanup"
+  ],
+  "properties": {
+    "contract_version": { "type": "string", "const": "1.0.0" },
+    "scenario_id": { "type": "string", "pattern": "^[A-Z][A-Z0-9_-]{2,48}$" },
+    "version": { "type": "integer", "minimum": 1 },
+    "title": { "type": "string", "minLength": 1 },
+    "business_intent": { "type": "string", "minLength": 1 },
+    "source_ref": { "type": "string" },
+    "coverage_mode": { "$ref": "common.schema.json#/$defs/coverageMode" },
+    "route": { "type": "string", "minLength": 1 },
+    "start_state_summary": { "type": "string" },
+    "preconditions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["recipe_id", "params"],
+        "properties": {
+          "recipe_id": { "type": "string", "minLength": 1 },
+          "params": { "type": "object" },
+          "description": { "type": "string" }
+        }
+      }
+    },
+    "network_watches": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["watch_id", "method", "url_pattern"],
+        "properties": {
+          "watch_id": { "type": "string", "minLength": 1 },
+          "method": { "type": "string", "enum": ["GET", "POST", "PUT", "PATCH", "DELETE"] },
+          "url_pattern": { "type": "string", "minLength": 1 },
+          "extract_vars": {
+            "type": "object",
+            "additionalProperties": { "type": "string", "minLength": 1 }
+          }
+        }
+      }
+    },
+    "sut_steps": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["step_id", "action", "must_use_ui"],
+        "properties": {
+          "step_id": { "type": "string", "pattern": "^S[0-9]{2,4}$" },
+          "action": {
+            "type": "string",
+            "enum": [
+              "navigate",
+              "expand_node",
+              "click_control",
+              "fill_control",
+              "select_option",
+              "wait_for_business_signal",
+              "assert_visible"
+            ]
+          },
+          "control_id": { "type": "string", "minLength": 1 },
+          "node_id": { "type": "string", "minLength": 1 },
+          "url_path": { "type": "string", "minLength": 1 },
+          "value": { "type": "string" },
+          "must_use_ui": { "type": "boolean", "const": true },
+          "is_write_action": { "type": "boolean" },
+          "watch_id": { "type": "string", "minLength": 1 },
+          "wait_signal": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind"],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": ["response_watch", "control_visible", "node_children_loaded", "aria_not_busy"]
+              },
+              "watch_id": { "type": "string" },
+              "control_id": { "type": "string" },
+              "node_id": { "type": "string" },
+              "expected_text": { "type": "string" }
+            }
+          },
+          "timeout_ms": { "type": "integer", "minimum": 500, "maximum": 60000 },
+          "description": { "type": "string" }
+        }
+      }
+    },
+    "assertions": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["assertion_id", "channel", "mandatory", "comparator", "expected"],
+        "properties": {
+          "assertion_id": { "type": "string", "pattern": "^A[0-9]{2,4}$" },
+          "channel": { "type": "string", "enum": ["ui", "network", "backend"] },
+          "mandatory": { "type": "boolean" },
+          "description": { "type": "string" },
+          "control_id": { "type": "string" },
+          "node_id": { "type": "string" },
+          "watch_id": { "type": "string" },
+          "field_path": { "type": "string" },
+          "probe_recipe": { "type": "string" },
+          "probe_params": { "type": "object" },
+          "same_flow_var": { "type": "string", "minLength": 1 },
+          "comparator": {
+            "type": "string",
+            "enum": ["equals", "contains", "not_contains", "subset_match", "exists", "status_ok"]
+          },
+          "expected": {}
+        }
+      }
+    },
+    "cleanup": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["required"],
+      "properties": {
+        "required": { "type": "boolean" },
+        "recipe_id": { "type": "string" },
+        "params": { "type": "object" },
+        "same_flow_var": { "type": "string" }
+      }
+    },
+    "review_attestation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["reviewer_id", "isolated_context", "reviewed_at", "verdict"],
+      "properties": {
+        "reviewer_id": { "type": "string", "minLength": 1 },
+        "isolated_context": { "type": "boolean" },
+        "reviewed_at": { "$ref": "common.schema.json#/$defs/isoDateTime" },
+        "verdict": { "type": "string", "enum": ["approved", "changes_requested"] },
+        "notes": { "type": "string" }
+      }
+    },
+    "sealed": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["scenario_sha256", "sealed_at"],
+      "properties": {
+        "scenario_sha256": { "$ref": "common.schema.json#/$defs/sha256" },
+        "sealed_at": { "$ref": "common.schema.json#/$defs/isoDateTime" }
+      }
+    }
+  }
+}

@@ -1,0 +1,70 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://green-proof.local/schemas/control-map.schema.json",
+  "title": "Green Proof Versioned Control Map",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["contract_version", "map_id", "version", "route", "build_id", "containers", "controls"],
+  "properties": {
+    "contract_version": { "type": "string", "const": "1.0.0" },
+    "map_id": { "type": "string", "pattern": "^[a-z][a-z0-9_-]{2,48}$" },
+    "version": { "type": "integer", "minimum": 1 },
+    "route": { "type": "string", "minLength": 1 },
+    "build_id": { "type": "string", "minLength": 1 },
+    "source_file_hints": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "api_endpoints": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "containers": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["container_id", "locator"],
+        "properties": {
+          "container_id": { "type": "string", "minLength": 1 },
+          "locator": { "$ref": "common.schema.json#/$defs/locatorSpec" },
+          "node_locator_template": { "type": "string" },
+          "description": { "type": "string" }
+        }
+      }
+    },
+    "controls": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["control_id", "control_type", "strategy_tier", "locator"],
+        "properties": {
+          "control_id": { "type": "string", "minLength": 1 },
+          "control_type": { "$ref": "common.schema.json#/$defs/controlType" },
+          "container_id": { "type": "string" },
+          "node_scoped": { "type": "boolean" },
+          "strategy_tier": { "$ref": "common.schema.json#/$defs/groundingMode" },
+          "locator": { "$ref": "common.schema.json#/$defs/locatorSpec" },
+          "som_fallback": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["enabled", "visual_hint"],
+            "properties": {
+              "enabled": { "type": "boolean" },
+              "container_selector": { "type": "string" },
+              "visual_hint": { "type": "string", "minLength": 1 },
+              "expected_icon_kind": { "type": "string" },
+              "max_candidates": { "type": "integer", "minimum": 1, "maximum": 60 },
+              "recommended_testid": { "type": "string" },
+              "recommended_aria_label": { "type": "string" }
+            }
+          },
+          "verified_by_run": { "type": "string" },
+          "source_component_hint": { "type": "string" }
+        }
+      }
+    }
+  }
+}

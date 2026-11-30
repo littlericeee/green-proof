@@ -1,0 +1,41 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://green-proof.local/schemas/pitfall.schema.json",
+  "title": "Green Proof Pitfall Ledger Entry",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "contract_version",
+    "pitfall_id",
+    "route",
+    "control_type",
+    "failure_signature",
+    "applicable_build",
+    "symptom",
+    "root_cause",
+    "guard_rule",
+    "source_run_id",
+    "status"
+  ],
+  "properties": {
+    "contract_version": { "type": "string", "const": "1.0.0" },
+    "pitfall_id": { "type": "string", "pattern": "^PIT-[A-Z0-9_-]{3,48}$" },
+    "route": { "type": "string", "minLength": 1 },
+    "control_type": { "$ref": "common.schema.json#/$defs/controlType" },
+    "failure_signature": { "type": "string", "minLength": 1 },
+    "applicable_build": { "type": "string", "minLength": 1 },
+    "symptom": { "type": "string", "minLength": 1 },
+    "root_cause": { "type": "string", "minLength": 1 },
+    "guard_rule": { "type": "string", "minLength": 1 },
+    "source_run_id": { "type": "string", "minLength": 1 },
+    "verified_run_id": { "type": "string" },
+    "status": {
+      "type": "string",
+      "enum": ["draft", "active", "stale", "retired"]
+    },
+    "hit_count": { "type": "integer", "minimum": 0 },
+    "last_verified_at": { "$ref": "common.schema.json#/$defs/isoDateTime" },
+    "retired_reason": { "type": "string" },
+    "superseded_by": { "type": "string" }
+  }
+}

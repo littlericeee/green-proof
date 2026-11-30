@@ -1,0 +1,11 @@
+node_modules
+dist
+test-results
+playwright-report
+.green-proof-ws
+*.tgz
+.env
+.env.*
+!.env.example
+!.env.test
+.DS_Store
