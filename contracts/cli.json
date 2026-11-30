@@ -38,18 +38,18 @@
     },
     "run": {
       "subcommands": ["exec", "reconcile", "show"],
-      "summary": "Execute an approved RunPlan with deterministic Playwright + Set-of-Mark fallback, or reconcile crash side effects."
+      "summary": "Execute an approved RunPlan, optionally using --proposal-id to run the digest-bound candidate map before promotion. Reconcile interrupted writes using the original plan snapshot."
     },
     "repair": {
-      "subcommands": ["propose", "verify", "promote", "list"],
-      "summary": "Propose locator-only ControlMap repairs, run positive/negative verification, and promote after approval."
+      "subcommands": ["propose", "verify", "approve", "promote", "list"],
+      "summary": "Propose a locator change, verify --proposal-id with --positive-run and --negative-run, then approve with --reviewer. Promotion rechecks both evidence runs before saving the candidate map."
     },
     "pitfall": {
       "subcommands": ["add", "query", "retire"],
       "summary": "Manage SQLite + FTS5 pitfall ledger with exact filtering, full-text recall, and staleness retirement."
     },
     "select": {
-      "summary": "Select minimal impacted scenarios from git diff with explicit rationale and uncovered-file warnings."
+      "summary": "Select impacted scenarios from git diff. Full-suite fallback requires a sealed scenario inventory from --workspace or an explicit comma-separated --all-scenarios list."
     },
     "report": {
       "subcommands": ["generate"],

@@ -77,7 +77,8 @@
           },
           "created_at": { "$ref": "common.schema.json#/$defs/isoDateTime" },
           "updated_at": { "$ref": "common.schema.json#/$defs/isoDateTime" },
-          "reconciliation_note": { "type": "string" }
+          "reconciliation_note": { "type": "string" },
+          "cleanup_status": { "type": "string", "enum": ["failed", "cleaned"] }
         }
       }
     },

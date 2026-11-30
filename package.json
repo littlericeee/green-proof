@@ -8,10 +8,10 @@
     "node": ">=22.5.0"
   },
   "bin": {
-    "green-proof": "./dist/cli.js"
+    "green-proof": "./dist/src/cli.js"
   },
   "exports": {
-    ".": "./dist/index.js"
+    ".": "./dist/src/index.js"
   },
   "files": [
     "dist",
@@ -31,7 +31,7 @@
     "test:unit": "node --no-warnings --test \"dist/tests/unit/**/*.test.js\"",
     "test:e2e": "playwright test",
     "test": "npm run build && npm run test:unit && npm run test:e2e",
-    "cli": "node --no-warnings dist/cli.js"
+    "cli": "node --no-warnings dist/src/cli.js"
   },
   "dependencies": {
     "@playwright/test": "^1.65.1",

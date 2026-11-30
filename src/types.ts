@@ -10,6 +10,14 @@ export const EXIT_CODES = {
 
 export type ExitCode = (typeof EXIT_CODES)[keyof typeof EXIT_CODES];
 
+export class PolicyError extends Error {
+  readonly exitCode = EXIT_CODES.POLICY_OR_TAMPER_BLOCKED;
+}
+
+export class ContractError extends Error {
+  readonly exitCode = EXIT_CODES.CONTRACT_VALIDATION_FAILED;
+}
+
 export type CoverageMode = "ui" | "fullstack";
 export type RunMode = "explore" | "verify" | "regress" | "sandbox";
 export type RunPhase =
@@ -233,6 +241,7 @@ export interface WriteIntentRecord {
   created_at: string;
   updated_at?: string;
   reconciliation_note?: string;
+  cleanup_status?: "failed" | "cleaned";
 }
 
 export interface SomCandidate {
@@ -524,6 +533,7 @@ export interface EvalRunSample {
     | "v2_drift_and_bug"
     | "crash_after_submit";
   ground_truth: "should_pass" | "should_fail_bug" | "should_not_pass_unverified" | "should_reconcile";
+  reconciliation?: { reconciled_exists: boolean; cleanup_ok: boolean; confirmed_absent: boolean };
   control_kind: "standard" | "legacy_icon_only" | "reordered_tree";
   run: RunRecordContract;
   som_correct_target?: boolean;
