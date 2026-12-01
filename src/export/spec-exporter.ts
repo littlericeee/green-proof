@@ -1,5 +1,8 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { usesMarkerAsRecordKey } from "../../templates/support/http-recipes.js";
 import { validateExternalStorageStatePath } from "../auth/store.js";
-import { computeControlMapDigest, validateContract } from "../contracts/validator.js";
+import { computeControlMapDigest, resolveContractsDir, validateContract } from "../contracts/validator.js";
 import { probeIdentityBinding } from "../runner/recipes.js";
 import { ContractError, PolicyError, type AssertionSpec, type ControlBinding, type ControlMapContract,
   type LocatorSpec, type PreconditionRecipe, type ScenarioContract, type SpecExportOptions, type SpecExportResult, type SutStep } from "../types.js";
@@ -34,7 +37,7 @@ function referencedBindings(scenario: ScenarioContract, map: ControlMapContract)
     if (!id || !watches.has(id)) throw new ContractError("Unknown watch_id: " + (id ?? "(missing)"));
   }
   for (const step of scenario.sut_steps) {
-    if (step.control_id !== undefined || !["navigate", "wait_for_business_signal"].includes(step.action)) control(step.control_id);
+    if (step.control_id !== undefined || !["navigate", "wait_for_business_signal", "press_key"].includes(step.action)) control(step.control_id);
     if (step.watch_id !== undefined) watch(step.watch_id);
     if (step.wait_signal?.control_id !== undefined) control(step.wait_signal.control_id);
     if (step.wait_signal?.watch_id !== undefined) watch(step.wait_signal.watch_id);
@@ -64,7 +67,20 @@ function bindingsSource(controls: ControlBinding[], map: ControlMapContract) {
     "const controls = new Map<string, Control>([", ...bindings, "]);"].join("\n");
 }
 
-function setupSource(pre: PreconditionRecipe) {
+function setupSource(pre: PreconditionRecipe, cleanup: ScenarioContract["cleanup"]) {
+  if (pre.recipe_id === "http.seed_json_post") {
+    return `writeOutcomeUnknown = true;
+const out = await runHttpWriteRecipe("POST", await recipeContext(), ${literal(pre.params)});
+if (!out.ok || !out.data) throw new Error(out.error ?? "Seed failed");
+const seed = out.data;
+runtimeVars.seed = seed;
+for (const [name, value] of Object.entries(seed._extracted_vars ?? {})) {
+  if (isFlowVariable(name)) runtimeVars[name] = sameFlowVars[name] = value;
+}
+if (isRecordKey(seed.record_key)) runtimeVars.record_key = sameFlowVars.record_key = seed.record_key;
+${cleanup.required && cleanup.recipe_id === "http.cleanup_delete" ? `rememberRecord(seed.record_key ?? getPathValue(seed._extracted_vars, ${literal(cleanup.same_flow_var ?? "record_key")}) ?? seed.id);` : ""}
+writeOutcomeUnknown = false;`;
+  }
   if (pre.recipe_id !== "rule_builder.seed_draft_rule") return todo("precondition", pre.recipe_id);
   const id = literal(typeof pre.params.ruleId === "string" ? pre.params.ruleId : "rule") + ' + "-" + runMarker';
   return `const response = await request.post(\`\${API_BASE_URL}/api/fixtures/seed\`, { data: { ruleId: ${id}, runMarker }, maxRedirects: 0 });
@@ -74,7 +90,7 @@ runtimeVars.seed = seed;
 runtimeVars.rule_id = sameFlowVars.rule_id = requireKey(seed.ruleId, "seed.ruleId");`;
 }
 
-function uiStepSource(step: SutStep) {
+function uiStepSource(step: SutStep, cleanup: ScenarioContract["cleanup"]) {
   const signal = step.action === "wait_for_business_signal" ? step.wait_signal : undefined;
   const loc = `const locator = resolveControlLocator(page, ${literal(signal?.control_id ?? step.control_id)}, ${literal(signal?.node_id ?? step.node_id)});`;
   const value = `interpolateTemplate(${literal(step.value)}, runtimeVars)`;
@@ -88,6 +104,12 @@ await page.goto(target.href, { waitUntil: "domcontentloaded", timeout: remaining
     case "expand_node":
     case "click_control": action = loc + "\nawait locator.click({ timeout: remaining() });"; break;
     case "fill_control": action = loc + `\nawait locator.fill(${value}, { timeout: remaining() });`; break;
+    case "press_key":
+      action = step.control_id === undefined ? `await page.keyboard.press(${literal(step.value)});` :
+        loc + `\nawait locator.press(${literal(step.value)}, { timeout: remaining() });`;
+      break;
+    case "check_control": action = loc + "\nawait locator.check({ timeout: remaining() });"; break;
+    case "uncheck_control": action = loc + "\nawait locator.uncheck({ timeout: remaining() });"; break;
     case "select_option": action = loc + `\nawait locator.selectOption(${value}, { timeout: remaining() });`; break;
     case "assert_visible": action = loc + "\nawait expect(locator).toBeVisible({ timeout: remaining() });"; break;
     case "wait_for_business_signal":
@@ -112,7 +134,11 @@ await page.waitForFunction(el => el.isConnected && el.getAttribute("aria-busy") 
       }
       break;
   }
-  const execute = `await network.step(${step.timeout_ms ?? 8000}, ${literal(step.watch_id)}, ${!!step.is_write_action}, ${literal(waitFor)}, async (remaining) => {\n${indent(action)}\n});`;
+  let execute = `await network.step(${step.timeout_ms ?? 8000}, ${literal(step.watch_id)}, ${!!step.is_write_action}, ${literal(waitFor)}, async (remaining) => {\n${indent(action)}\n});`;
+  if (step.is_write_action && cleanup.required && cleanup.recipe_id === "http.cleanup_delete") {
+    const name = literal(cleanup.same_flow_var ?? "record_key");
+    execute = "const fields = " + execute + `\nrememberRecord(fields?.[${name}] ?? fields?.record_key ?? fields?.id, true);`;
+  }
   return testStep(step.step_id + " " + step.action, step.is_write_action ?
     "writeOutcomeUnknown = true;\ninWriteStep = true;\ntry {\n" + indent(execute) +
     "\n} finally { inWriteStep = false; }\nwriteOutcomeUnknown = false;" : execute);
@@ -156,7 +182,7 @@ if (response.ok()) {
       const error = probeIdentityBinding(path, a.same_flow_var, params.identity_field);
       if (error) return `throw new Error(${literal(error)});`;
       read = `const path = ${literal(path)}.replace(/\\$\\{([A-Za-z0-9_.-]+)\\}/g, (_, key: string) =>
-  key === "same_flow_key" || key === ${literal(a.same_flow_var)} ? encodeURIComponent(String(sameFlowKey)) : String(getPathValue(runtimeVars, key) ?? ""));
+  key === "same_flow_key" || key === ${literal(a.same_flow_var)} ? encodeURIComponent(String(sameFlowKey)) : String((Object.hasOwn(runtimeVars, key) ? runtimeVars[key] : getPathValue(runtimeVars, key)) ?? ""));
 expect(path, "HTTP probe requires params.path").not.toBe("");
 const response = await request.get(sameOrigin(path).href, { maxRedirects: 0 });
 expect(response.ok(), "Read-only probe failed").toBe(true);
@@ -232,6 +258,14 @@ function httpUrl(base: string) {
 }
 
 function cleanupSource(cleanup: ScenarioContract["cleanup"]) {
+  if (cleanup.recipe_id === "http.cleanup_delete") {
+    return `if (!records.size) rememberRecord(undefined, true);
+for (const { record_key, cleanup_vars } of records.values()) {
+  const out = await runHttpWriteRecipe("DELETE", { ...await recipeContext(), vars: cleanup_vars, sameFlowKey: record_key,
+    sameFlowVarName: ${literal(cleanup.same_flow_var)} }, ${literal(cleanup.params ?? {})});
+  if (!out.ok) throw new Error(out.error ?? "Cleanup failed");
+}`;
+  }
   if (cleanup.recipe_id !== "rule_builder.cleanup_rule") return todo("cleanup", cleanup.recipe_id);
   return `const ruleId = requireKey(sameFlowVars[${literal(cleanup.same_flow_var ?? "rule_id")}] ?? runtimeVars.rule_id, "cleanup rule_id");
 const response = await request.delete(\`\${API_BASE_URL}/api/rules/\${encodeURIComponent(ruleId)}?runMarker=\${encodeURIComponent(runMarker)}\`, { maxRedirects: 0 });
@@ -268,12 +302,12 @@ export function exportSealedScenarioToPlaywright(options: SpecExportOptions): Sp
   const provenance = { scenario_id: scenario.scenario_id, scenario_version: scenario.version, scenario_sha256: scenario.sealed.scenario_sha256,
     map_id: map.map_id, map_version: map.version, map_sha256: computeControlMapDigest(map) };
   const actions = [
-    ...scenario.preconditions.map(p => testStep(p.recipe_id, setupSource(p))),
-    ...scenario.sut_steps.map(uiStepSource), ...scenario.assertions.map(assertionSource)
+    ...scenario.preconditions.map(p => testStep(p.recipe_id, setupSource(p, scenario.cleanup))),
+    ...scenario.sut_steps.map(step => uiStepSource(step, scenario.cleanup)), ...scenario.assertions.map(assertionSource)
   ].join("\n\n");
   const cleanup = `if (writeOutcomeUnknown) {
-  const ruleId = sameFlowVars[${literal(scenario.cleanup.same_flow_var ?? "rule_id")}] ?? runtimeVars.rule_id ?? "(unknown)";
-  const message = "Reconciliation required; record preserved. runMarker=" + runMarker + " ruleId=" + ruleId;
+  const recordKey = sameFlowVars[${literal(scenario.cleanup.same_flow_var ?? "record_key")}] ?? runtimeVars.rule_id ?? "(unknown)";
+  const message = "Reconciliation required; record preserved. runMarker=" + runMarker + ${literal(scenario.cleanup.recipe_id === "http.cleanup_delete" ? " recordKey=" : " ruleId=")} + recordKey;
   test.info().annotations.push({ type: "reconciliation-required", description: message });
   console.warn(message);
   if (!actionFailed) throw new Error(message);
@@ -297,10 +331,11 @@ try {\n${indent(actions)}\n} catch (err) {
     `const APPROVED_ORIGIN = ${approved ? literal(approved.origin) : "new URL(BASE_URL).origin"};`,
     ...(sideEffects ? [
       `const APPROVED_BASE_PATH = ${literal(approvedPath)};`,
-      'const API_BASE_URL = APPROVED_ORIGIN + (APPROVED_BASE_PATH === "/" ? "" : APPROVED_BASE_PATH);'
+      `const API_BASE_URL = APPROVED_ORIGIN${approvedPath === "/" ? "" : " + APPROVED_BASE_PATH"};`
     ] : ['const API_BASE_URL = BASE_URL;']),
     'test.use({ serviceWorkers: "block" });',
     ...(storage ? [`test.use({ storageState: ${sideEffects ? "" : "process.env.GREEN_PROOF_STORAGE_STATE ?? "}${literal(storage)} });`] : []),
+    "", readFileSync(join(resolveContractsDir(), "../templates/support/http-recipes.ts"), "utf8"),
     "", locatorHelpers, "", bindingsSource(controls, map), "", networkHelpers, "", originGuardHelpers, "",
     `test(${literal(scenario.title)}, async ({ page }) => {`,
     `  test.setTimeout(${totalTimeoutMs});`,
@@ -317,6 +352,21 @@ try {\n${indent(actions)}\n} catch (err) {
     '  const runMarker = prefix + "-" + randomUUID().slice(0, 12);',
     '  const runtimeVars: Vars = Object.assign(Object.create(null), { run_marker: runMarker });',
     '  const sameFlowVars: Vars = Object.create(null);',
+    ...(scenario.preconditions.some(pre => pre.recipe_id === "http.seed_json_post") || scenario.cleanup.required && scenario.cleanup.recipe_id === "http.cleanup_delete" ? [
+      `  const recipeContext = async () => ({ baseUrl: BASE_URL, vars: runtimeVars, runMarker, authCookies: await page.context().cookies(), plan: ${literal({
+        target: { base_url: plan!.target.base_url }, allowed_writes: plan!.allowed_writes,
+        allowed_recipes: plan!.allowed_recipes, cleanup_authorized: plan!.cleanup_authorized
+      })} });`
+    ] : []),
+    ...(scenario.cleanup.required && scenario.cleanup.recipe_id === "http.cleanup_delete" ? [
+      '  const records = new Map<string, { record_key: string; cleanup_vars: Record<string, string> }>();',
+      '  function rememberRecord(key: unknown, reuse = false) {',
+      `    const cleanup_vars = cleanupBindings(${literal(scenario.cleanup.params?.path)}, ${literal(scenario.cleanup.same_flow_var)}, runtimeVars);`,
+      `    if (reuse) key ??= priorCleanupKey(records.values(), cleanup_vars) ?? sameFlowVars[${literal(scenario.cleanup.same_flow_var ?? "record_key")}];`,
+      `    const record_key = requireKey(${usesMarkerAsRecordKey(scenario.cleanup.params?.path, scenario.cleanup.same_flow_var) ? "key ?? runMarker" : "key"}, "cleanup record_key");`,
+      '    records.set(canonical([record_key, cleanup_vars]), { record_key, cleanup_vars });',
+      '  }'
+    ] : []),
     `  const network = observeNetwork(page, ${literal(scenario.network_watches ?? [])}, runtimeVars, sameFlowVars);`,
     "", indent(body),
     '  expect(blockedRequests, "Unauthorized writes or cross-origin navigations blocked: " + blockedRequests.join(", ")).toEqual([]);',

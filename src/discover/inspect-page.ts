@@ -38,6 +38,8 @@ export function inspectPage({ maxControls, crawl }: { maxControls: number; crawl
   });
   const containerIndex = new Map(containers.map(({ element }, index) => [element, index]));
   const candidates = [];
+  const nodeTemplates = new Set<string>();
+  const occurrences = new WeakMap<Element, Map<string, number>>();
   for (const el of Array.from(document.querySelectorAll<HTMLElement>(interactive))) {
     if (candidates.length >= maxControls) break;
     if (!visible(el)) continue;
@@ -83,6 +85,17 @@ export function inspectPage({ maxControls, crawl }: { maxControls: number; crawl
     else if (tag === "select" || role === "combobox") controlType = "select";
     else if (role === "button" || el.hasAttribute("data-action")) controlType = !meaningful.test(text) ? "icon_button" : "button";
     else if (formControl) controlType = "input";
+    if (nodeScoped && node) {
+      const key = JSON.stringify([index, controlType, iconOnly, locator]);
+      // Equal accessible names within one row can resolve to distinct positional bindings.
+      const counts = occurrences.get(node) ?? new Map<string, number>();
+      const ordinal = counts.get(key) ?? 0;
+      counts.set(key, ordinal + 1);
+      occurrences.set(node, counts);
+      const template = key + ordinal;
+      if (nodeTemplates.has(template)) continue;
+      nodeTemplates.add(template);
+    }
     const root = nodeScoped ? node! : container?.element ?? null;
     const row = el.parentElement?.closest('tr, [role="row"], li, [data-row-id]');
     const scopedCss = row && row !== root && (!root || root.contains(row))

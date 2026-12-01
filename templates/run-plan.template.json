@@ -1,0 +1,24 @@
+{
+  "contract_version": "1.0.0",
+  "plan_id": "PLAN-CHECKLIST",
+  "mode": "verify",
+  "scenario_ref": {
+    "scenario_id": "CHECKLIST_OPEN",
+    "version": 1,
+    "scenario_sha256": "d932a14b7275d19e98df8c749bc9216d0b90d32875539e5e055c3ef8faee621e"
+  },
+  "map_ref": {
+    "map_id": "checklist",
+    "version": 1,
+    "map_sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+  },
+  "target": { "base_url": "https://checklist.example.test", "environment_alias": "sandbox", "build_id": "checklist-1" },
+  "account_alias": "reviewer",
+  "run_marker": "checklist-smoke",
+  "browser_controller": "playwright",
+  "allowed_writes": [],
+  "allowed_recipes": [],
+  "cleanup_authorized": false,
+  "evidence_dir": "runs/checklist",
+  "authorization": { "approved": false, "scope_mode": "per_run" }
+}

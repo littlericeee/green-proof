@@ -1,9 +1,6 @@
 import { execFile } from "node:child_process";
-import { mkdtempSync, readFileSync, symlinkSync } from "node:fs";
-import { createServer, type RequestListener } from "node:http";
+import { readFileSync, symlinkSync } from "node:fs";
 import { createRequire } from "node:module";
-import type { AddressInfo } from "node:net";
-import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { expect, test } from "@playwright/test";
@@ -15,10 +12,10 @@ import { WorkspaceLedger } from "../../src/storage/ledger.js";
 import type { DiscoverMapResult, ScenarioContract } from "../../src/types.js";
 import { approveExport } from "../export-plan.js";
 import { createSandboxRunPlan } from "../../examples/rule-builder/fixtures.js";
+import { cli, serve, workspace } from "./fixture-site.js";
 
 const execute = promisify(execFile);
 const require = createRequire(import.meta.url);
-const workspace = () => mkdtempSync(join(tmpdir(), "gp-discover-export-"));
 
 test("run exec and standalone specs agree on negative visibility, expected wait text and watched 503 responses", async () => {
   test.setTimeout(180_000);
@@ -66,22 +63,6 @@ test("run exec and standalone specs agree on negative visibility, expected wait 
     for (const name of ["duplicate", "waiting", "unavailable"]) expect(result.stdout).toMatch(new RegExp("✘.*" + name + ".spec.ts"));
   } finally { ledger.close(); await site.close(); }
 });
-
-async function cli<T>(...args: string[]): Promise<T> {
-  let result: unknown;
-  const code = await runCli(args, output => { result = output; });
-  expect(code, JSON.stringify(result)).toBe(0);
-  return result as T;
-}
-
-async function serve(handler: RequestListener) {
-  const server = createServer(handler);
-  await new Promise<void>((done, reject) => server.once("error", reject).listen(0, "127.0.0.1", done));
-  return {
-    url: "http://127.0.0.1:" + (server.address() as AddressInfo).port,
-    close: () => new Promise<void>(done => { server.closeAllConnections(); server.close(() => done()); })
-  };
-}
 
 test("RuleForge discovery registers semantic bindings and identifies unlabelled legacy icons without interaction", async ({ page }) => {
   const ws = workspace();

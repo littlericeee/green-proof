@@ -107,6 +107,12 @@ function checkStep(step: SutStep, errors: string[]): void {
       requireField("value", typeof step.value === "string");
       requireField("control_id", nonempty(step.control_id));
       break;
+    case "press_key":
+      requireField("value", nonempty(step.value));
+      if (step.control_id !== undefined) requireField("control_id", nonempty(step.control_id));
+      break;
+    case "check_control":
+    case "uncheck_control":
     case "click_control":
     case "assert_visible":
       requireField("control_id", nonempty(step.control_id));

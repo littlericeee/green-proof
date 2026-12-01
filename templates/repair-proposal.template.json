@@ -1,0 +1,17 @@
+{
+  "contract_version": "1.0.0",
+  "proposal_id": "REP-CHECKLIST",
+  "source_run_id": "run-checklist-drift",
+  "scenario_id": "CHECKLIST_OPEN",
+  "scenario_version": 1,
+  "scenario_sha256": "d932a14b7275d19e98df8c749bc9216d0b90d32875539e5e055c3ef8faee621e",
+  "map_id": "checklist",
+  "base_map_version": 1,
+  "target_control_id": "new-item",
+  "patch_kind": "locator_binding_replace",
+  "before_locator": { "strategy": "label", "value": "New item", "exact": true },
+  "after_locator": { "strategy": "testid", "value": "new-item" },
+  "rationale": "The field label changed when the checklist editor was redesigned.",
+  "same_node_proof": "Both bindings identify the single text input in the new-item form.",
+  "approval": { "status": "proposed" }
+}

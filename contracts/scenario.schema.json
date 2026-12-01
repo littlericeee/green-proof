@@ -66,8 +66,12 @@
         "required": ["step_id", "action", "must_use_ui"],
         "allOf": [
           {
-            "if": { "properties": { "action": { "const": "expand_node" } } },
+            "if": { "properties": { "action": { "enum": ["expand_node", "check_control", "uncheck_control"] } } },
             "then": { "properties": { "control_id": {} }, "required": ["control_id"] }
+          },
+          {
+            "if": { "properties": { "action": { "const": "press_key" } } },
+            "then": { "properties": { "value": { "type": "string", "pattern": "\\S" } }, "required": ["value"] }
           },
           {
             "if": { "required": ["wait_signal"], "properties": { "wait_signal": { "type": "object", "properties": { "kind": { "const": "aria_not_busy" } } } } },
@@ -85,6 +89,9 @@
               "navigate",
               "expand_node",
               "click_control",
+              "press_key",
+              "check_control",
+              "uncheck_control",
               "fill_control",
               "select_option",
               "wait_for_business_signal",

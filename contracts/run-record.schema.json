@@ -66,6 +66,7 @@
           "step_id": { "type": "string" },
           "run_marker": { "type": "string" },
           "record_key": { "type": ["string", "null"] },
+          "cleanup_vars": { "type": "object", "additionalProperties": { "type": "string" } },
           "status": {
             "type": "string",
             "enum": [

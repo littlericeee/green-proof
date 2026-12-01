@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { closeSync, mkdtempSync, openSync, writeFileSync } from "node:fs";
+import { closeSync, mkdtempSync, openSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -99,9 +99,9 @@ test("selects from real Git tree refs in a repository with whitespace in its pat
   };
   git(["init", "--quiet"]);
   const blob = git(["hash-object", "-w", "--stdin"], "synthetic evidence\n");
-  const tree = (file: string) => {
+  const tree = (file: string, folder = "ui") => {
     const ui = git(["mktree", "-z"], `100644 blob ${blob}\t${file}\0`);
-    const src = git(["mktree"], `040000 tree ${ui}\tui\n`);
+    const src = git(["mktree"], `040000 tree ${ui}\t${folder}\n`);
     return git(["mktree"], `040000 tree ${src}\tsrc\n`);
   };
   const base_ref = tree("old\tname.ts");
@@ -111,4 +111,10 @@ test("selects from real Git tree refs in a repository with whitespace in its pat
   assert.equal(result.head_ref, head_ref);
   assert.deepEqual(result.changed_files, [{ status: "R", old_path: "src/ui/old\tname.ts", path: "src/ui/new\nname.ts" }]);
   assert.deepEqual(result.selected_scenarios.map(entry => entry.scenario_id), ["smoke", "ui"]);
+  const starter: ImpactMapConfig = JSON.parse(readFileSync("templates/impact-map.template.json", "utf8"));
+  const checklist = runGitDiffSelect({ repo_dir, base_ref: tree("list.ts", "checklist"), head_ref: tree("items.ts", "checklist"),
+    impact_map: starter, all_scenario_ids: ["CHECKLIST_OPEN"] });
+  assert.equal(checklist.fallback_to_full_suite, false);
+  assert.deepEqual(checklist.selected_scenarios.map(entry => entry.scenario_id), ["CHECKLIST_OPEN"]);
+  assert.match(checklist.selected_scenarios[0]!.reasons.join(" "), /matched ui_component/);
 });

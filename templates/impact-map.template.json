@@ -1,0 +1,8 @@
+{
+  "contract_version": "1.0.0",
+  "always_run_smoke": ["CHECKLIST_OPEN"],
+  "shared_core_prefixes": ["src/shared/"],
+  "mappings": [
+    { "path_prefix": "src/checklist/", "layer": "ui_component", "scenario_ids": ["CHECKLIST_OPEN"] }
+  ]
+}

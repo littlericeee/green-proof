@@ -1,0 +1,18 @@
+{
+  "contract_version": "1.0.0",
+  "scenario_id": "CHECKLIST_OPEN",
+  "version": 1,
+  "title": "Open the checklist",
+  "business_intent": "A reviewer can open the checklist and see the field for a new item.",
+  "coverage_mode": "ui",
+  "route": "/checklist",
+  "preconditions": [],
+  "sut_steps": [
+    { "step_id": "S01", "action": "navigate", "url_path": "/checklist", "must_use_ui": true },
+    { "step_id": "S02", "action": "assert_visible", "control_id": "new-item", "must_use_ui": true }
+  ],
+  "assertions": [
+    { "assertion_id": "A01", "channel": "ui", "mandatory": true, "control_id": "new-item", "comparator": "exists", "expected": true }
+  ],
+  "cleanup": { "required": false }
+}

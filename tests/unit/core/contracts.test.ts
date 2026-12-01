@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { statSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { test } from "node:test";
 import {
@@ -33,6 +33,31 @@ function invalid(kind: ContractKind, data: unknown, expected: RegExp): void {
   assert.equal(result.valid, false);
   assert.match(result.errors.join("\n"), expected);
 }
+
+for (const kind of ["scenario", "run-plan", "repair-proposal"] as const) {
+  test("starter template validates as " + kind, () => {
+    const template = JSON.parse(readFileSync(join(resolveContractsDir(), "../templates", kind + ".template.json"), "utf8"));
+    valid(kind, template);
+    if (kind === "run-plan") assert.deepEqual(template.authorization, { approved: false, scope_mode: "per_run" });
+  });
+}
+
+test("keyboard and checkbox actions enforce their operands before sealing", () => {
+  const scenario = scenarioDraft();
+  const step = (fields: Partial<SutStep>) => ({ ...scenario, sut_steps: [
+    { step_id: "S01", action: "press_key" as const, must_use_ui: true as const, ...fields }
+  ] });
+  for (const value of [undefined, "", "  "]) {
+    invalid("scenario", step({ value }), /value/);
+    assert.throws(() => sealScenario(step({ value })), /value/);
+  }
+  for (const control_id of [undefined, "editor"]) valid("scenario", step({ value: "Control+Enter", control_id }));
+  for (const action of ["check_control", "uncheck_control"] as const) {
+    invalid("scenario", step({ action }), /control_id/);
+    assert.throws(() => sealScenario(step({ action })), /control_id/);
+    valid("scenario", step({ action, control_id: "done" }));
+  }
+});
 
 test("canonical JSON preserves array positions, sorts numeric keys and retains JSON object keys", () => {
   assert.equal(canonicalJson({ "2": 2, "10": 10, array: [undefined, { a: undefined }] }),

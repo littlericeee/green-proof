@@ -1,17 +1,6 @@
 import type { BrowserContext, Page } from "@playwright/test";
 
-function isWriteAllowed(method: string, urlPath: string, allowedWrites: string[]): boolean {
-  const sig = `${method.toUpperCase()} ${urlPath}`;
-  return allowedWrites.some((pattern) => {
-    const parts = pattern.trim().split(/\s+/);
-    if (parts.length === 2) {
-      const [m, regexStr] = parts;
-      if (m!.toUpperCase() !== method.toUpperCase()) return false;
-      return new RegExp(regexStr!).test(urlPath);
-    }
-    return new RegExp(pattern).test(sig);
-  });
-}
+import { isWriteAllowed } from "../../templates/support/http-recipes.js";
 
 export async function installOriginGuard(context: BrowserContext, page: Page, targetOrigin: string, allowedWrites: string[], blockedRequests: string[], hasActiveWriteIntent: () => boolean = () => false) {
   await context.routeWebSocket("**/*", socket => {

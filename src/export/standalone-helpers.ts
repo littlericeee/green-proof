@@ -1,19 +1,6 @@
 // Inlined verbatim into the standalone TypeScript spec.
 // This standalone guard mirrors the runner, including response-stage redirect checks.
 export const originGuardHelpers = String.raw`
-function isWriteAllowed(method: string, urlPath: string, allowedWrites: string[]): boolean {
-  const sig = method.toUpperCase() + " " + urlPath;
-  return allowedWrites.some((pattern) => {
-    const parts = pattern.trim().split(/\s+/);
-    if (parts.length === 2) {
-      const [m, regexStr] = parts;
-      if (m!.toUpperCase() !== method.toUpperCase()) return false;
-      return new RegExp(regexStr!).test(urlPath);
-    }
-    return new RegExp(pattern).test(sig);
-  });
-}
-
 async function installOriginGuard(context: BrowserContext, page: Page, targetOrigin: string, allowedWrites: string[], blockedRequests: string[], hasActiveWriteIntent: () => boolean = () => false) {
   await context.routeWebSocket("**/*", socket => {
     const url = new URL(socket.url());
@@ -93,20 +80,6 @@ type Control = { locator: Binding; container?: string; nodeScoped?: boolean };
 
 function cssEscapeAttr(value: string): string {
   return Array.from(value, c => "\\" + c.codePointAt(0)!.toString(16) + " ").join("");
-}
-
-function getPathValue(object: unknown, path: string): unknown {
-  if (!path) return object;
-  let value = object;
-  for (const part of path.split(".")) {
-    if (!value || typeof value !== "object" || !Object.hasOwn(value, part)) return undefined;
-    value = (value as Vars)[part];
-  }
-  return value;
-}
-
-function interpolateTemplate(template: string, vars: Vars): string {
-  return template.replace(/\$\{([A-Za-z0-9_.-]+)\}/g, (_, key: string) => String(getPathValue(vars, key) ?? ""));
 }
 
 function canonical(value: unknown): string {
@@ -227,6 +200,7 @@ function observeNetwork(page: Page, watches: Watch[], runtimeVars: Vars, sameFlo
         runtimeVars.run_marker = marker;
         Object.assign(sameFlowVars, values);
       }
+      return capture.events.findLast(e => e.sameStep && e.watch.watch_id === watchId)?.fields;
     } finally { clearTimeout(timer); }
   }
   return { history, step };

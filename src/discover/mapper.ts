@@ -88,11 +88,14 @@ export async function discoverControlMap(options: DiscoverMapOptions): Promise<D
           return id;
         });
         let count = 0, debtCount = 0;
+        const routeBindings = new Set<string>();
         for (const item of snapshot.candidates) {
           const { locator, iconOnly } = item;
           const icon = iconOnly ? inferIconKind(item.svg, item.text) : undefined;
           const containerId = scopes[item.index];
           const key = JSON.stringify([containerId, item.nodeScoped, locator, item.controlType, icon, locator.strategy === "scoped_css" ? url.href : null]);
+          if (routeBindings.has(key)) continue;
+          routeBindings.add(key);
           if (!controlKeys.has(key)) {
             if (map.controls.length === maxControls) continue;
             controlKeys.add(key);

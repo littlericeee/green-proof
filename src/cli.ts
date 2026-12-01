@@ -170,7 +170,7 @@ async function main(args: string[], out: typeof writeOutput): Promise<number> {
   if (!cmd || cmd === "--help" || cmd === "-h") {
     out({
       name: "green-proof",
-      version: "0.2.1",
+      version: "0.3.0",
       commands: [
         "doctor",
         "init <workspace>",
@@ -456,7 +456,8 @@ async function main(args: string[], out: typeof writeOutput): Promise<number> {
       const page = await context.newPage();
       const blockedRequests: string[] = [];
       await installOriginGuard(context, page, url.origin, [], blockedRequests);
-      await page.goto(url.href, { waitUntil: "networkidle" });
+      await page.goto(url.href, { waitUntil: "domcontentloaded", timeout: 20_000 });
+      await page.waitForLoadState("networkidle", { timeout: 1_500 }).catch(() => {});
       const res = { ...await captureSetOfMark(page, { outputPath: capturePath(output), validateOutputPath: capturePath, containerSelector }), blocked_requests: blockedRequests };
       if (manifest) {
         atomicWriteJson(capturePath(manifest), res);

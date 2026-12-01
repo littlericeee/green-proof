@@ -84,6 +84,31 @@ for (const problem of ["tampered", "unsealed"] as const) {
   });
 }
 
+test("export emits scoped and page keypresses plus strict checkbox actions inside watched steps", t => {
+  const { revise, options, map } = fixture(t);
+  revise(s => {
+    const control_id = map.controls[0]!.control_id;
+    const watched = { control_id, must_use_ui: true as const, is_write_action: true, watch_id: s.network_watches![0]!.watch_id };
+    s.sut_steps = [
+      { step_id: "S01", action: "press_key", value: "Tab", must_use_ui: true },
+      { step_id: "S02", action: "press_key", value: "Enter", ...watched },
+      { step_id: "S03", action: "check_control", ...watched }, { step_id: "S04", action: "uncheck_control", ...watched }
+    ];
+  });
+  const { spec } = exportSealedScenarioToPlaywright(options);
+  for (const call of ['page.keyboard.press("Tab")', 'locator.press("Enter", { timeout: remaining() })',
+    'locator.check({ timeout: remaining() })', 'locator.uncheck({ timeout: remaining() })']) assert.ok(spec.includes(call), call);
+  assert.equal(spec.match(/inWriteStep = true;/g)?.length, 3);
+});
+
+for (const action of ["press_key", "check_control", "uncheck_control"] as const) {
+  test("export rejects unknown control_id on " + action, t => {
+    const { revise, options } = fixture(t);
+    revise(s => { s.sut_steps = [{ step_id: "S01", action, value: "Enter", must_use_ui: true, control_id: "unmapped" }]; });
+    assert.throws(() => exportSealedScenarioToPlaywright(options), /Unknown control_id/);
+  });
+}
+
 for (const reference of ["step control", "wait control", "assertion control", "step watch", "wait watch", "assertion watch"]) {
   test("export rejects missing " + reference, async t => {
     const { options, revise, cli, file } = fixture(t);

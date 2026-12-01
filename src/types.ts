@@ -83,6 +83,9 @@ export interface SutStep {
     | "navigate"
     | "expand_node"
     | "click_control"
+    | "press_key"
+    | "check_control"
+    | "uncheck_control"
     | "fill_control"
     | "select_option"
     | "wait_for_business_signal"
@@ -307,6 +310,7 @@ export interface WriteIntentRecord {
   intent_id: string;
   step_id: string;
   record_key?: string | null;
+  cleanup_vars?: Record<string, string>;
   run_marker?: string;
   status: WriteIntentStatus;
   created_at: string;

@@ -1,4 +1,5 @@
 import { installOriginGuard } from "./origin-guard.js";
+import { cleanupBindings, isFlowVariable, isRecordKey, priorCleanupKey, usesMarkerAsRecordKey } from "../../templates/support/http-recipes.js";
 import { buildLocatorFromSpec } from "./locator.js";
 import fs from "node:fs";
 import path from "node:path";
@@ -244,16 +245,23 @@ export async function executeApprovedPlan(options: ExecutePlanOptions): Promise<
     runtimeVars.run_marker = marker;
     const recipeContext = { baseUrl: plan.target.base_url, runMarker: marker, plan, vars: runtimeVars,
       authCookies: storageState?.cookies };
+    const genericCleanup = scenario.cleanup.required && scenario.cleanup.recipe_id === "http.cleanup_delete";
+    const cleanupVar = scenario.cleanup.same_flow_var ?? (genericCleanup ? "record_key" : "rule_id");
+    const markerKey = genericCleanup && usesMarkerAsRecordKey(scenario.cleanup.params?.path, scenario.cleanup.same_flow_var)
+      ? marker : undefined;
 
     function pendingIntent(stepId: string, key?: string, ordinal?: number): WriteIntentRecord {
       const intent: WriteIntentRecord = { intent_id: `INT-${runId}-${stepId}${ordinal === undefined ? "" : "-" + ordinal}`,
         step_id: stepId, run_marker: marker, record_key: key, status: "pending", created_at: new Date().toISOString() };
+      if (genericCleanup && key) intent.cleanup_vars = cleanupBindings(scenario.cleanup.params?.path, scenario.cleanup.same_flow_var, runtimeVars);
       ledger.recordWriteIntent(runId, intent);
       writeIntents.push(intent);
       return intent;
     }
     function commitIntent(intent: WriteIntentRecord, key: unknown) {
-      if (key != null && ["string", "number"].includes(typeof key) && String(key).trim()) intent.record_key ??= String(key);
+      if (isRecordKey(key)) intent.record_key ??= String(key);
+      intent.record_key ??= markerKey;
+      if (genericCleanup) intent.cleanup_vars = cleanupBindings(scenario.cleanup.params?.path, scenario.cleanup.same_flow_var, runtimeVars);
       intent.status = scenario.cleanup.required ? "committed_pending_cleanup" : "committed";
       intent.updated_at = new Date().toISOString();
       ledger.recordWriteIntent(runId, intent);
@@ -276,13 +284,26 @@ export async function executeApprovedPlan(options: ExecutePlanOptions): Promise<
           preflightFailure = `Precondition '${pre.recipe_id}' failed: ${out.error ?? "unknown"}`;
           break;
         }
-        if (intent) commitIntent(intent, out.data?.record_key ?? out.data?.ruleId ?? out.data?.id);
         if (out.data) {
           runtimeVars.seed = out.data;
-          if (typeof out.data.ruleId === "string") {
+          if (pre.recipe_id === "http.seed_json_post") {
+            const vars = out.data._extracted_vars;
+            if (vars && typeof vars === "object") {
+              for (const [name, value] of Object.entries(vars)) {
+                if (isFlowVariable(name)) runtimeVars[name] = sameFlowVars[name] = value;
+              }
+            }
+            if (isRecordKey(out.data.record_key)) runtimeVars.record_key = sameFlowVars.record_key = out.data.record_key;
+          } else if (typeof out.data.ruleId === "string") {
             runtimeVars.rule_id = out.data.ruleId;
             sameFlowVars.rule_id = out.data.ruleId;
           }
+        }
+        if (intent) {
+          const key = pre.recipe_id === "http.seed_json_post" ? out.data?.record_key ??
+            getPathValue(out.data?._extracted_vars, scenario.cleanup.same_flow_var ?? "record_key") ?? out.data?.id :
+            out.data?.record_key ?? out.data?.ruleId ?? out.data?.id;
+          commitIntent(intent, key);
         }
       }
     } catch (err) {
@@ -356,9 +377,13 @@ export async function executeApprovedPlan(options: ExecutePlanOptions): Promise<
           // Write-intent WAL BEFORE executing a write UI action
           let activeIntent: WriteIntentRecord | undefined;
           if (step.is_write_action) {
-            const key = getPathValue(runtimeVars.seed, "ruleId");
-            const useSeedKey = !scenario.cleanup.same_flow_var || scenario.cleanup.same_flow_var === "rule_id";
-            activeIntent = pendingIntent(step.step_id, useSeedKey && typeof key === "string" ? key : undefined);
+            const extract = watches.find(w => w.watch_id === step.watch_id)?.extract_vars ?? {};
+            const capturesKey = [cleanupVar, "record_key", "id"].some(name => Object.hasOwn(extract, name));
+            const priorKey = genericCleanup && !capturesKey ? priorCleanupKey(writeIntents,
+              cleanupBindings(scenario.cleanup.params?.path, scenario.cleanup.same_flow_var, runtimeVars)) : undefined;
+            const key = genericCleanup ? (capturesKey ? undefined : priorKey ?? sameFlowVars[cleanupVar] ?? markerKey) :
+              cleanupVar === "rule_id" ? getPathValue(runtimeVars.seed, "ruleId") : undefined;
+            activeIntent = pendingIntent(step.step_id, isRecordKey(key) ? String(key) : undefined);
             writeWindow = true;
           }
 
@@ -418,7 +443,7 @@ export async function executeApprovedPlan(options: ExecutePlanOptions): Promise<
               confirmations.every(event => event.status >= 200 && event.status < 300);
             if (confirmed) {
               const fields = confirmations.at(-1)!.extracted_vars;
-              commitIntent(activeIntent, fields[scenario.cleanup.same_flow_var ?? "rule_id"] ?? fields.record_key ?? fields.rule_id ?? fields.id);
+              commitIntent(activeIntent, fields[cleanupVar] ?? fields.record_key ?? (genericCleanup ? undefined : fields.rule_id) ?? fields.id);
             }
             if (!confirmed) {
               activeIntent.status = "submit_outcome_unknown";
@@ -524,8 +549,16 @@ export async function executeApprovedPlan(options: ExecutePlanOptions): Promise<
     }
 
     // Preserve unconfirmed writes for the read-only reconciliation probe.
-    const cleanupKey = sameFlowVars[scenario.cleanup.same_flow_var ?? "rule_id"] ?? runtimeVars.rule_id;
-    if (scenario.cleanup.required && cleanupKey != null && String(cleanupKey).trim() && !hasUnknownWrites) {
+    const cleanupKey = sameFlowVars[cleanupVar] ?? markerKey;
+    const cleanupTargets = new Map<string, { key: string; vars?: Record<string, string> }>();
+    const cleanedTargets = new Set<string>();
+    if (genericCleanup) {
+      for (const intent of writeIntents) if (isRecordKey(intent.record_key)) {
+        cleanupTargets.set(cleanupIdentity(intent), { key: intent.record_key, vars: intent.cleanup_vars });
+      }
+    }
+    if (!cleanupTargets.size && isRecordKey(cleanupKey)) cleanupTargets.set("", { key: String(cleanupKey) });
+    if (scenario.cleanup.required && (cleanupTargets.size || genericCleanup) && !hasUnknownWrites) {
       if (!plan.cleanup_authorized) {
         cleanupResult = {
           required: true,
@@ -537,24 +570,22 @@ export async function executeApprovedPlan(options: ExecutePlanOptions): Promise<
         try {
           requireRecipeKind(scenario.cleanup.recipe_id, "cleanup", customRecipes);
           if (context) recipeContext.authCookies = await context.cookies();
-          const out = await runRegisteredRecipe(
-            scenario.cleanup.recipe_id,
-            recipeContext,
-            { ...scenario.cleanup.params, ruleId: cleanupKey },
-            customRecipes
-          );
-          cleanupResult = {
-            required: true,
-            executed: true,
-            status: out.ok ? "PASS" : "FAIL",
-            cleaned_records: out.ok ? [String(cleanupKey)] : [],
-            ...(out.error ? { note: out.error } : {})
-          };
+          cleanupResult = { required: true, executed: true, status: "PASS", cleaned_records: [] };
+          if (!cleanupTargets.size) throw new Error("Missing same-flow cleanup key");
+          for (const [identity, { key, vars }] of cleanupTargets) {
+            const out = await runRegisteredRecipe(scenario.cleanup.recipe_id,
+              { ...recipeContext, vars: vars ?? runtimeVars, sameFlowKey: key, sameFlowVarName: scenario.cleanup.same_flow_var },
+              genericCleanup ? scenario.cleanup.params : { ...scenario.cleanup.params, ruleId: key }, customRecipes);
+            if (!out.ok) throw new Error(out.error ?? "Cleanup failed");
+            cleanupResult.cleaned_records!.push(key);
+            cleanedTargets.add(identity);
+          }
         } catch (err) {
           cleanupResult = {
             required: true,
             executed: true,
             status: "FAIL",
+            cleaned_records: cleanupResult.cleaned_records,
             note: err instanceof Error ? err.message : String(err)
           };
         }
@@ -562,7 +593,8 @@ export async function executeApprovedPlan(options: ExecutePlanOptions): Promise<
     }
 
     for (const intent of writeIntents.filter(i => i.status === "committed_pending_cleanup")) {
-      if (cleanupResult.status === "PASS" && intent.record_key && cleanupResult.cleaned_records?.includes(intent.record_key)) {
+      if (genericCleanup ? cleanedTargets.has(cleanupIdentity(intent)) :
+          intent.record_key && cleanupResult.cleaned_records?.includes(intent.record_key)) {
         intent.status = "committed";
         intent.cleanup_status = "cleaned";
       } else if (cleanupResult.status === "FAIL") intent.cleanup_status = "failed";
@@ -734,15 +766,8 @@ async function executeSingleStep(params: {
       return { record: baseRecord, modelCalls };
     }
 
-    // All remaining actions require a registered control_id
-    const control = step.control_id ? controlById.get(step.control_id) : undefined;
-    if (!control) {
-      baseRecord.status = "FAIL";
-      baseRecord.error = `LOCATOR_FAILED: unknown control_id '${step.control_id}'`;
-      return { record: baseRecord, modelCalls };
-    }
-
     const watchSpec = step.watch_id ? watches.find((w) => w.watch_id === step.watch_id) : undefined;
+    if (step.watch_id && !watchSpec) throw new Error(`Unknown watch_id '${step.watch_id}'`);
     const armResponseWaiter = () => {
       if (!watchSpec) return null;
       const p = page.waitForResponse(
@@ -753,6 +778,17 @@ async function executeSingleStep(params: {
       return p;
     };
 
+    if (step.action === "press_key" && step.control_id === undefined) {
+      const response = armResponseWaiter();
+      await page.keyboard.press(step.value!);
+      await response;
+      baseRecord.must_use_ui_verified = true;
+      baseRecord.grounding_mode = "tier1_semantic";
+      return { record: baseRecord, modelCalls };
+    }
+
+    const control = step.control_id ? controlById.get(step.control_id) : undefined;
+    if (!control) throw new Error(`LOCATOR_FAILED: unknown control_id '${step.control_id}'`);
     const scopeRoot = resolveScopeRoot(page, control, controlMap, step.node_id);
     const locator = buildLocatorFromSpec(scopeRoot, control.locator);
 
@@ -888,6 +924,12 @@ async function executeSingleStep(params: {
     const actionResponsePromise = armResponseWaiter();
     if (step.action === "click_control" || step.action === "expand_node") {
       await locator.click({ timeout: remaining() });
+    } else if (step.action === "press_key") {
+      await locator.press(step.value!, { timeout: remaining() });
+    } else if (step.action === "check_control") {
+      await locator.check({ timeout: remaining() });
+    } else if (step.action === "uncheck_control") {
+      await locator.uncheck({ timeout: remaining() });
     } else if (step.action === "fill_control") {
       await locator.fill(interpolateTemplate(step.value ?? "", runtimeVars), { timeout: remaining() });
     } else if (step.action === "select_option") {
@@ -998,6 +1040,10 @@ function evaluateNetworkAssertion(
   };
 }
 
+function cleanupIdentity(intent: WriteIntentRecord) {
+  return canonicalJson([intent.record_key, intent.cleanup_vars ?? {}]);
+}
+
 /**
  * Reconciles unreconciled crash write intents using an approved read-only probe
  * BEFORE any retry or cleanup is allowed.
@@ -1076,17 +1122,25 @@ export async function reconcileRunWriteIntents(params: RunAuthOptions & {
   const heartbeat = setInterval(() => ledger.heartbeat(runId), 15_000).unref();
   try {
     const cleanup = new Map<string, WriteIntentRecord[]>();
-    const context = (key?: string | null) => ({ baseUrl: plan.target.base_url, runMarker: marker, plan,
-      vars: { rule_id: key, run_marker: marker }, authCookies: auth?.cookies });
+    const context = (key?: string | null, name?: string, vars?: Record<string, string>) => ({ baseUrl: plan.target.base_url, runMarker: marker, plan,
+      vars: { rule_id: key, ...(name && isFlowVariable(name) && { [name]: key }), ...vars, record_key: key, run_marker: marker },
+      sameFlowVarName: name, authCookies: auth?.cookies });
     let cleanupOk = true;
     let unprovenMarker = false;
     for (const intent of ledger.getWriteIntents(runId)) {
       if (intent.status === "pending" || intent.status === "submit_outcome_unknown" ||
           (["committed_pending_cleanup", "reconciled_exists_pending_cleanup"].includes(intent.status) && !intent.record_key)) {
         const byMarker = !intent.record_key;
-        const probe = byMarker && !supportsMarkerLookup(probeRecipeId, customRecipes) ? undefined :
-          await runRegisteredRecipe(probeRecipeId, context(intent.record_key),
-            { ruleId: intent.record_key, runMarker: marker, setup: intent.step_id.startsWith("setup:") }, customRecipes)
+        const genericProbe = probeRecipeId === "http.readonly_json_probe";
+        const assertion = genericProbe && scenario.assertions.find(a => a.channel === "backend" && a.probe_recipe === probeRecipeId &&
+          (!scenario.cleanup.same_flow_var || a.same_flow_var === scenario.cleanup.same_flow_var));
+        const probe = (byMarker && !supportsMarkerLookup(probeRecipeId, customRecipes)) || (genericProbe && !assertion) ? undefined :
+          await runRegisteredRecipe(probeRecipeId, assertion ?
+            { ...context(intent.record_key, assertion.same_flow_var, intent.cleanup_vars),
+              sameFlowKey: intent.cleanup_vars?.[assertion.same_flow_var!] ?? intent.record_key } : context(intent.record_key),
+            assertion ? assertion.probe_params : { ruleId: intent.record_key, runMarker: marker, setup: intent.step_id.startsWith("setup:") }, customRecipes)
+            .then(out => genericProbe && out.ok && out.data && typeof out.data === "object" && !Array.isArray(out.data) && !Object.hasOwn(out.data, "exists")
+              ? { ...out, data: { exists: true } } : out)
             .catch(error => ({ ok: false, data: undefined, error: String(error) }));
         if (byMarker && (!probe?.ok || typeof probe.data?.exists !== "boolean")) {
           ledger.recordWriteIntent(runId, { ...intent, status: intent.status === "reconciled_exists_pending_cleanup" ? intent.status : "submit_outcome_unknown",
@@ -1115,19 +1169,24 @@ export async function reconcileRunWriteIntents(params: RunAuthOptions & {
           cleanupOk = false;
           ledger.recordWriteIntent(runId, { ...intent, status: "reconciled_exists_pending_cleanup" });
         }
-        const group = cleanup.get(intent.record_key) ?? [];
+        const identity = cleanupIdentity(intent);
+        const group = cleanup.get(identity) ?? [];
         group.push(intent);
-        cleanup.set(intent.record_key, group);
+        cleanup.set(identity, group);
       }
     }
 
     let cleanupExecuted = false;
     if (cleanupRecipeId && !unprovenMarker) {
-      for (const [key, group] of cleanup) {
+      for (const group of cleanup.values()) {
+        const intent = group[0]!;
+        const key = intent.record_key!;
         cleanupExecuted = true;
         let ok = false;
         try {
-          const result = await runRegisteredRecipe(cleanupRecipeId, context(key), { ...scenario.cleanup.params, ruleId: key }, customRecipes);
+          const result = await runRegisteredRecipe(cleanupRecipeId,
+            { ...context(key, scenario.cleanup.same_flow_var, intent.cleanup_vars), sameFlowKey: key },
+            { ...scenario.cleanup.params, ruleId: key }, customRecipes);
           ok = result.ok;
         } catch { /* Persist failure so this record can be retried. */ }
         if (!ok) cleanupOk = false;

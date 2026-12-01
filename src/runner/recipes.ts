@@ -1,4 +1,6 @@
+import { fetchForRecipe as fetchScoped, getPathValue, runHttpWriteRecipe } from "../../templates/support/http-recipes.js";
 import { PolicyError, type PlaywrightStorageState, type RunPlanContract } from "../types.js";
+export { buildCookieHeaderForUrl, getPathValue, interpolateTemplate } from "../../templates/support/http-recipes.js";
 
 export interface RecipeContext {
   baseUrl: string;
@@ -27,7 +29,9 @@ const builtinKinds = {
   "rule_builder.probe_condition": "readonly_probe",
   "rule_builder.probe_by_marker": "readonly_probe",
   "rule_builder.cleanup_rule": "cleanup",
-  "http.readonly_json_probe": "readonly_probe"
+  "http.readonly_json_probe": "readonly_probe",
+  "http.seed_json_post": "seed",
+  "http.cleanup_delete": "cleanup"
 } as const satisfies Record<string, RecipeKind>;
 
 export function recipeKind(id: string, custom: Record<string, RecipeHandler>): RecipeKind | undefined {
@@ -49,50 +53,8 @@ function assertRecipeAllowed(plan: RunPlanContract, recipeId: string): void {
   }
 }
 
-export function interpolateTemplate(value: string, vars: Record<string, unknown>): string {
-  return value.replace(/\$\{([A-Za-z0-9_.-]+)\}/g, (_m, key: string) => {
-    const resolved = getPathValue(vars, key);
-    return resolved === undefined || resolved === null ? "" : String(resolved);
-  });
-}
-
-export function getPathValue(obj: unknown, dotPath: string): unknown {
-  if (!dotPath) return obj;
-  let current: unknown = obj;
-  for (const part of dotPath.split(".")) {
-    if (current === null || typeof current !== "object" || !Object.hasOwn(current, part)) {
-      return undefined;
-    }
-    current = (current as Record<string, unknown>)[part];
-  }
-  return current;
-}
-
-export function buildCookieHeaderForUrl(cookies: PlaywrightStorageState["cookies"], target: URL | string): string {
-  const targetUrl = new URL(target);
-  return cookies.filter(cookie => {
-    if (cookie.partitionKey) return false;
-    const domain = cookie.domain.toLowerCase();
-    const hostMatches = domain.startsWith(".")
-      ? targetUrl.hostname === domain.slice(1) || targetUrl.hostname.endsWith(domain)
-      : targetUrl.hostname === domain;
-    const path = cookie.path;
-    const pathMatches = path.startsWith("/") && (targetUrl.pathname === path ||
-      targetUrl.pathname.startsWith(path.endsWith("/") ? path : path + "/"));
-    return hostMatches && pathMatches && (!cookie.secure || targetUrl.protocol === "https:") &&
-      (cookie.expires === undefined || cookie.expires === -1 || cookie.expires * 1000 > Date.now()) &&
-      /^[!#$%&'*+.^_`|~\w-]+$/.test(cookie.name) && !/[;\x00-\x1f\x7f]/.test(cookie.value);
-  }).sort((left, right) => right.path.length - left.path.length)
-    .map(cookie => cookie.name + "=" + cookie.value).join("; ");
-}
-
 function fetchForRecipe(ctx: RecipeContext, target: URL | string, init: RequestInit) {
-  const url = new URL(target);
-  if (url.origin !== new URL(ctx.plan.target.base_url).origin) throw new PolicyError("Recipe URL outside target origin");
-  const headers = new Headers(init.headers);
-  const cookie = buildCookieHeaderForUrl(ctx.authCookies ?? [], url);
-  if (cookie) headers.set("cookie", cookie);
-  return fetch(url, { ...init, headers, redirect: "error" });
+  return fetchScoped(ctx, target, init, PolicyError);
 }
 
 export function probeIdentityBinding(path: string, sameFlowVarName: string | undefined, identityField: unknown) {
@@ -107,6 +69,8 @@ export function probeIdentityBinding(path: string, sameFlowVarName: string | und
 }
 
 const builtinRecipes: Record<keyof typeof builtinKinds, RecipeHandler> = {
+  "http.seed_json_post": (ctx, params) => runHttpWriteRecipe("POST", ctx, params, PolicyError),
+  "http.cleanup_delete": (ctx, params) => runHttpWriteRecipe("DELETE", ctx, params, PolicyError),
   "rule_builder.seed_draft_rule": async (ctx, params) => {
     const prefix = typeof params.ruleId === "string" ? params.ruleId : "rule";
     const ruleId = params.ruleId && ctx.plan.authorization.scope_mode !== "sandbox_fixed" ? prefix : `${prefix}-${ctx.runMarker}`;
@@ -239,7 +203,7 @@ const builtinRecipes: Record<keyof typeof builtinKinds, RecipeHandler> = {
     if (error) return { ok: false, error };
     const resolvedPath = rawPath.replace(/\$\{([A-Za-z0-9_.-]+)\}/g, (_, key: string) =>
       key === "same_flow_key" || key === ctx.sameFlowVarName ? encodeURIComponent(String(ctx.sameFlowKey)) :
-        String(getPathValue(ctx.vars, key) ?? ""));
+        String((Object.hasOwn(ctx.vars, key) ? ctx.vars[key] : getPathValue(ctx.vars, key)) ?? ""));
     const url = new URL(resolvedPath, ctx.baseUrl);
     if (url.origin !== new URL(ctx.baseUrl).origin) throw new PolicyError("Probe URL outside target origin");
     const res = await fetchForRecipe(ctx, url, { method: "GET" });
