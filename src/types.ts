@@ -13,6 +13,29 @@ export const EXIT_CODES = {
 
 export type ExitCode = (typeof EXIT_CODES)[keyof typeof EXIT_CODES];
 
+export type ExploreOp = "open" | "snapshot" | "act" | "som" | "export" | "close";
+export type ExploreAction = "select_tab" | "expand" | "open_panel" | "dismiss_panel" | "scroll" | "click" | "filter";
+export type ExploreStatus = "starting" | "ready" | "acting" | "closing" | "closed" | "expired" | "lost";
+export interface ExploreReadPolicy {
+  allow_get: { path_template: string; query?: Record<string, "integer" | "boolean" | "string" | "id"> }[];
+  static_terms?: string[];
+}
+export interface ExploreOptions {
+  scope?: string; depth?: number; max_controls?: number; max_chars?: number; cursor?: string;
+  action?: ExploreAction; ref?: string; mark_id?: number; value?: string; wait_ms?: number;
+  map_id?: string; version?: number; build_id?: string; register?: boolean;
+}
+export interface ExploreStart {
+  url: string; headed: boolean; strictSameOrigin: boolean; strictRedaction: boolean;
+  authAlias?: string; storageState?: string; policy?: ExploreReadPolicy;
+}
+export interface ExploreResult { code: number; data: Record<string, unknown> }
+export interface ExploreEnvelope {
+  protocol_version: 1; session_id: string; generation: string; request_id: string;
+  expected_revision: number | null; op: ExploreOp; direction: "command" | "response";
+  payload: ExploreOptions | ExploreResult;
+}
+
 export class PolicyError extends Error {
   readonly exitCode = EXIT_CODES.POLICY_OR_TAMPER_BLOCKED;
 }

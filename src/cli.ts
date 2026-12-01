@@ -4,6 +4,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
+import { randomUUID } from "node:crypto";
+import type { ExploreAction, ExploreOptions, ExploreReadPolicy } from "./types.js";
 import {
   captureInteractiveAuthLogin, deleteAuthProfile, importAuthProfile, listAuthProfiles,
   browserStorageState, checkRunAuth, loadAuthProfileState, readExternalStorageState
@@ -22,7 +24,8 @@ import { findForbiddenKey } from "./policy/verifier.js";
 import { installOriginGuard } from "./runner/origin-guard.js";
 import { scanDirectoryForSanitization } from "./sanitize/scanner.js";
 import { runGitDiffSelect } from "./select/diff-selector.js";
-import { atomicWriteJson, atomicWriteText, WorkspaceLedger } from "./storage/ledger.js";
+import { atomicWriteJson, atomicWriteText, reservedWorkspaceRoot, WorkspaceLedger } from "./storage/ledger.js";
+import { resolveWorkspace } from "./storage/workspace-fs.js";
 import {
   ContractError,
   EXIT_CODES,
@@ -170,9 +173,10 @@ async function main(args: string[], out: typeof writeOutput): Promise<number> {
   if (!cmd || cmd === "--help" || cmd === "-h") {
     out({
       name: "green-proof",
-      version: "0.3.0",
+      version: "0.4.0",
       commands: [
         "doctor",
+        "explore open|snapshot|act|som|export|status|list|close",
         "init <workspace>",
         "validate --kind <kind> <file>",
         "spec seal|verify-seal|list",
@@ -198,6 +202,56 @@ async function main(args: string[], out: typeof writeOutput): Promise<number> {
   }
 
   if (cmd === "doctor") return cmdDoctor(out);
+
+  if (cmd === "explore") {
+    if (!sub) throw new CliError("Unknown explore subcommand", 2);
+    const { flags, positional } = parseFlags(args.slice(2));
+    if (positional.length || args.filter(arg => arg.startsWith("--")).length !== Object.keys(flags).length)
+      throw new CliError("Unexpected or duplicate explore argument", 2);
+    const ws = reqFlag(flags, "workspace");
+    const { listSessions, openSession, sessionCommand } = await import("./explore/daemon.js");
+    if (sub === "list") { out({ sessions: listSessions(ws) }); return 0; }
+    if (sub === "open") {
+      checkAuthFlags(flags, false);
+      const file = optionalFlag(flags, "read-policy");
+      let policy: ExploreReadPolicy | undefined;
+      if (file) {
+        try { policy = JSON.parse(fs.readFileSync(file, "utf8")); }
+        catch { throw new ContractError("INVALID_READ_POLICY"); }
+        if (!validateContract("explore-read-policy", policy).valid) throw new ContractError("INVALID_READ_POLICY");
+      }
+      const storage = optionalFlag(flags, "storage-state");
+      const result = await openSession(ws, optionalFlag(flags, "session-id") ?? randomUUID(), numericFlag(flags, "idle-ttl-ms") ?? 600000, {
+        url: reqFlag(flags, "url"), headed: switchFlag(flags, "headed"), strictSameOrigin: switchFlag(flags, "strict-same-origin"),
+        strictRedaction: switchFlag(flags, "strict-redaction"), authAlias: optionalFlag(flags, "auth-alias"),
+        storageState: storage && path.resolve(storage), policy
+      });
+      out(result.data); return result.code;
+    }
+    const id = reqFlag(flags, "session");
+    const opts: ExploreOptions = {};
+    if (sub === "act") {
+      opts.action = reqFlag(flags, "action") as ExploreAction;
+      opts.ref = optionalFlag(flags, "ref");
+      opts.mark_id = numericFlag(flags, "mark-id");
+      if (flags.value !== undefined && typeof flags.value !== "string") throw new CliError("Missing --value", 2);
+      opts.value = flags.value as string | undefined;
+      opts.wait_ms = numericFlag(flags, "wait-ms");
+    }
+    if (sub === "som" || sub === "snapshot") opts.scope = optionalFlag(flags, "scope");
+    if (sub === "snapshot") {
+      opts.depth = numericFlag(flags, "depth"); opts.max_controls = numericFlag(flags, "max-controls");
+      opts.max_chars = numericFlag(flags, "max-chars"); opts.cursor = optionalFlag(flags, "cursor");
+    }
+    if (sub === "export") {
+      opts.map_id = optionalFlag(flags, "map-id"); opts.version = numericFlag(flags, "version");
+      opts.build_id = optionalFlag(flags, "build-id"); opts.register = switchFlag(flags, "register");
+    }
+    const revision = ["act", "som", "export"].includes(sub) ? Number(reqFlag(flags, "snapshot")) : null;
+    const result = await sessionCommand(ws, id, sub as "act" | "som" | "export" | "snapshot" | "status" | "close", opts,
+      revision, sub === "act" ? reqFlag(flags, "request-id") : undefined);
+    out(result.data); return result.code;
+  }
 
   if (cmd === "init") {
     const { positional } = parseFlags(args.slice(1));
@@ -428,7 +482,15 @@ async function main(args: string[], out: typeof writeOutput): Promise<number> {
     const manifest = optionalFlag(flags, "manifest-out");
     const containerSelector = typeof flags["container"] === "string" ? flags["container"] : undefined;
     const alias = optionalFlag(flags, "auth-alias");
-    const ledger = new WorkspaceLedger(reqFlag(flags, "workspace"));
+    const workspace = resolveWorkspace(reqFlag(flags, "workspace"));
+    for (const [file, ext] of [[output, ".png"], [manifest, ".json"]] as const) {
+      if (file === undefined) continue;
+      const root = path.relative(workspace, path.resolve(file)).split(path.sep)[0]!;
+      if (reservedWorkspaceRoot(root) || path.extname(file).toLowerCase() !== ext) {
+        throw new PolicyError("Capture requires an unmanaged workspace output with extension " + ext);
+      }
+    }
+    const ledger = new WorkspaceLedger(workspace);
     let storageState;
     const capturePath = (file: string) => {
       const safe = ledger.workspaceFile(file);
@@ -441,8 +503,12 @@ async function main(args: string[], out: typeof writeOutput): Promise<number> {
       return safe;
     };
     try {
-      capturePath(output);
-      if (manifest) capturePath(manifest);
+      const image = capturePath(output);
+      if (manifest) {
+        const json = capturePath(manifest);
+        const a = fs.statSync(image, { throwIfNoEntry: false }), b = fs.statSync(json, { throwIfNoEntry: false });
+        if (image === json || (a && b && a.dev === b.dev && a.ino === b.ino)) throw new PolicyError("Capture outputs must be distinct");
+      }
       storageState = browserStorageState(loadSelectedState(alias, optionalFlag(flags, "storage-state"), ledger));
     } finally { ledger.close(); }
     const { chromium } = await import("@playwright/test");
@@ -527,6 +593,7 @@ async function main(args: string[], out: typeof writeOutput): Promise<number> {
           probeRecipeId: probe,
           authAlias: optionalFlag(flags, "auth-alias"), storageStatePath: optionalFlag(flags, "storage-state"),
           useAccountAuth: switchFlag(flags, "use-account-auth"),
+          rebindLegacyAuth: switchFlag(flags, "rebind-legacy-auth"),
           ...(cleanup ? { cleanupRecipeId: cleanup } : {})
         });
         out(result);
@@ -761,7 +828,8 @@ async function main(args: string[], out: typeof writeOutput): Promise<number> {
 
 export async function runCli(args: string[], out = writeOutput): Promise<number> {
   try {
-    return await main(args, out);
+    return await main(args, args[0] === "explore" && out === writeOutput ?
+      payload => { process.stdout.write(JSON.stringify(payload)+"\n"); } : out);
   } catch (err) {
     out({ error: err instanceof Error ? err.message : String(err),
       ...(err instanceof CliError && err.details ? { details: err.details } : {}) });

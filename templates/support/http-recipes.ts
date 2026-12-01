@@ -166,9 +166,9 @@ function writeUrl(method: string, path: unknown, ctx: HttpRecipeContext, vars: R
   return url;
 }
 
-export async function runHttpWriteRecipe(method: "POST" | "DELETE", ctx: HttpRecipeContext,
+export function validateHttpWriteRecipeParams(method: "POST" | "DELETE", ctx: HttpRecipeContext,
   params: Record<string, unknown>, PolicyError: ErrorConstructorForRecipe = Error
-): Promise<{ ok: boolean; data?: Record<string, unknown>; error?: string }> {
+) {
   const cleanup = method === "DELETE";
   const id = cleanup ? "http.cleanup_delete" : "http.seed_json_post";
   if (!ctx.plan.allowed_recipes.includes(id) || (cleanup && ctx.plan.cleanup_authorized !== true)) {
@@ -186,9 +186,7 @@ export async function runHttpWriteRecipe(method: "POST" | "DELETE", ctx: HttpRec
   const url = writeUrl(method, params.path, ctx, vars, PolicyError);
   if (cleanup) {
     if (params.allow_404 !== undefined && typeof params.allow_404 !== "boolean") throw new PolicyError("allow_404 must be boolean");
-    const res = await fetchForRecipe(ctx, url, { method }, PolicyError);
-    return res.ok || (params.allow_404 === true && res.status === 404) ? { ok: true } :
-      { ok: false, error: "Cleanup DELETE failed with HTTP " + res.status };
+    return { method: "DELETE" as const, url };
   }
   const dotPath = (v: unknown): v is string => typeof v === "string" && v.split(".").every(part => !!part.trim());
   if (!jsonObject(params.body)) throw new PolicyError("Seed requires a JSON object body");
@@ -197,8 +195,21 @@ export async function runHttpWriteRecipe(method: "POST" | "DELETE", ctx: HttpRec
   if (extracts !== undefined && (!jsonObject(extracts) || !Object.values(extracts).every(dotPath))) {
     throw new PolicyError("extract_vars must map variable names to dot paths");
   }
+  return { method: "POST" as const, url, body: JSON.stringify(interpolateBody(params.body, vars)), field, extracts };
+}
+
+export async function runHttpWriteRecipe(method: "POST" | "DELETE", ctx: HttpRecipeContext,
+  params: Record<string, unknown>, PolicyError: ErrorConstructorForRecipe = Error
+): Promise<{ ok: boolean; data?: Record<string, unknown>; error?: string }> {
+  const request = validateHttpWriteRecipeParams(method, ctx, params, PolicyError);
+  if (request.method === "DELETE") {
+    const res = await fetchForRecipe(ctx, request.url, { method }, PolicyError);
+    if (res.status === 200 || res.status === 204 || (params.allow_404 === true && res.status === 404)) return { ok: true };
+    return { ok: false, error: "Cleanup DELETE returned HTTP " + res.status + (res.ok ? " (asynchronous deletion not confirmed)" : "") };
+  }
+  const { url, field, extracts, body } = request;
   const res = await fetchForRecipe(ctx, url, { method, headers: { "content-type": "application/json" },
-    body: JSON.stringify(interpolateBody(params.body, vars)) }, PolicyError);
+    body }, PolicyError);
   if (!res.ok) return { ok: false, error: "Seed POST failed with HTTP " + res.status };
   const json: unknown = await res.json();
   if (!jsonObject(json)) return { ok: false, error: "Seed response must be a JSON object" };

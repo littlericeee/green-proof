@@ -1,5 +1,5 @@
 import { fetchForRecipe as fetchScoped, getPathValue, runHttpWriteRecipe } from "../../templates/support/http-recipes.js";
-import { PolicyError, type PlaywrightStorageState, type RunPlanContract } from "../types.js";
+import { PolicyError, type PlaywrightStorageState, type RunPlanContract, type ScenarioContract } from "../types.js";
 export { buildCookieHeaderForUrl, getPathValue, interpolateTemplate } from "../../templates/support/http-recipes.js";
 
 export interface RecipeContext {
@@ -9,12 +9,14 @@ export interface RecipeContext {
   vars: Record<string, unknown>;
   sameFlowKey?: unknown;
   sameFlowVarName?: string;
+  reconciliation?: boolean;
   authCookies?: PlaywrightStorageState["cookies"];
 }
 
 export interface RecipeOutput {
   ok: boolean;
   data?: Record<string, unknown>;
+  resourceExists?: boolean;
   error?: string;
 }
 
@@ -68,12 +70,35 @@ export function probeIdentityBinding(path: string, sameFlowVarName: string | und
   }
 }
 
+function seedRuleId(plan: RunPlanContract, marker: string, params: Record<string, unknown>) {
+  const prefix = typeof params.ruleId === "string" && params.ruleId ? params.ruleId : "rule";
+  return params.ruleId && plan.authorization.scope_mode !== "sandbox_fixed" ? prefix : prefix + "-" + marker;
+}
+
+export function seedResourcePaths(plan: RunPlanContract, marker: string, scenario: ScenarioContract) {
+  const paths = new Set<string>();
+  const base = plan.target.base_url.replace(/\/+$/, "") + "/";
+  for (const { recipe_id, params = {} } of scenario.preconditions) {
+    if (recipeKind(recipe_id, {}) === "readonly_probe") continue;
+    if (recipe_id === "rule_builder.seed_draft_rule") {
+      paths.add(new URL(base + "api/rules/" + encodeURIComponent(seedRuleId(plan, marker, params))).pathname);
+    } else {
+      if (typeof params.ruleId === "string") paths.add(new URL(base + "api/rules/" + encodeURIComponent(params.ruleId)).pathname);
+      if (typeof params.path === "string") {
+        const path = params.path.replaceAll("${run_marker}", encodeURIComponent(marker));
+        const url = URL.parse(path, base);
+        if (url && !path.includes("${")) paths.add(url.pathname);
+      }
+    }
+  }
+  return paths;
+}
+
 const builtinRecipes: Record<keyof typeof builtinKinds, RecipeHandler> = {
   "http.seed_json_post": (ctx, params) => runHttpWriteRecipe("POST", ctx, params, PolicyError),
   "http.cleanup_delete": (ctx, params) => runHttpWriteRecipe("DELETE", ctx, params, PolicyError),
   "rule_builder.seed_draft_rule": async (ctx, params) => {
-    const prefix = typeof params.ruleId === "string" ? params.ruleId : "rule";
-    const ruleId = params.ruleId && ctx.plan.authorization.scope_mode !== "sandbox_fixed" ? prefix : `${prefix}-${ctx.runMarker}`;
+    const ruleId = seedRuleId(ctx.plan, ctx.runMarker, params);
     const res = await fetchForRecipe(ctx, `${ctx.baseUrl}/api/fixtures/seed`, {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -207,14 +232,18 @@ const builtinRecipes: Record<keyof typeof builtinKinds, RecipeHandler> = {
     const url = new URL(resolvedPath, ctx.baseUrl);
     if (url.origin !== new URL(ctx.baseUrl).origin) throw new PolicyError("Probe URL outside target origin");
     const res = await fetchForRecipe(ctx, url, { method: "GET" });
-    if (!res.ok) {
+    if (ctx.reconciliation && res.status === 404) return { ok: true, resourceExists: false };
+    if (!res.ok || (ctx.reconciliation && res.status !== 200)) {
       return { ok: false, error: `Read-only HTTP probe failed with HTTP ${res.status}` };
     }
     const data = (await res.json()) as Record<string, unknown>;
+    if (ctx.reconciliation && (!data || typeof data !== "object" || Array.isArray(data))) {
+      return { ok: false, error: "Expected a JSON resource object for reconciliation" };
+    }
     if (typeof params.identity_field === "string" && String(getPathValue(data, params.identity_field) ?? "") !== String(ctx.sameFlowKey)) {
       return { ok: false, error: "Read-only HTTP probe identity_field does not match the same-flow key" };
     }
-    return { ok: true, data };
+    return ctx.reconciliation ? { ok: true, resourceExists: true } : { ok: true, data };
   }
 };
 

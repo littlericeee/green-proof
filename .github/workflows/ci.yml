@@ -32,6 +32,7 @@ jobs:
           npm install --no-audit --no-fund "$RUNNER_TEMP"/green-proof-*.tgz
           npx --no-install green-proof --help
           npx --no-install green-proof doctor
+          npx --no-install green-proof explore --help
           npx --no-install green-proof validate --kind scenario node_modules/green-proof/examples/packaging.scenario.json
           for kind in scenario run-plan repair-proposal; do
             npx --no-install green-proof validate --kind "$kind" "node_modules/green-proof/templates/$kind.template.json"

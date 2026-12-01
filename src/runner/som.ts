@@ -1,11 +1,13 @@
 import { inferIconKind } from "./icon-kind.js";
 import { atomicWriteFile } from "../storage/ledger.js";
-import type { Page } from "@playwright/test";
+import type { ElementHandle, Page } from "@playwright/test";
+import { renderPrivateMarks } from "./private-som.js";
 import { sha256Hex } from "../contracts/validator.js";
 import type { ControlBinding, SomCandidate } from "../types.js";
 
 export interface SomCaptureResult {
   annotated_image_path: string;
+  offset?: { x: number; y: number };
   annotated_image_sha256: string;
   candidates: SomCandidate[];
 }
@@ -36,12 +38,19 @@ export async function captureSetOfMark(
     validateOutputPath?: (file: string) => string;
     containerSelector?: string;
     maxCandidates?: number;
+    privateScope?: ElementHandle<HTMLElement>;
+    privateLabels?: { element:ElementHandle<HTMLElement>; label:string }[];
   }
 ): Promise<SomCaptureResult> {
   const maxCandidates = options.maxCandidates ?? 32;
-
+  if (options.privateScope) {
+    const { bytes, candidates, offset } = await renderPrivateMarks(page, options.privateScope, maxCandidates, options.privateLabels);
+    atomicWriteFile(options.validateOutputPath?.(options.outputPath) ?? options.outputPath, bytes);
+    return { annotated_image_path: options.outputPath, annotated_image_sha256: sha256Hex(bytes), candidates, offset };
+  }
+  const overlayId = "__gp_som_overlay";
   const candidates = await page.evaluate(
-    ({ containerSelector, maxCount }) => {
+    ({ containerSelector, maxCount, overlayId }) => {
       const containers = containerSelector === undefined ? undefined : document.querySelectorAll(containerSelector);
       if (containers && containers.length !== 1) throw new Error("LOCATOR_FAILED: SoM requires exactly one container");
       const root: ParentNode = containers?.[0] ?? document;
@@ -53,10 +62,10 @@ export async function captureSetOfMark(
       );
 
       // Remove any stale overlay first
-      document.getElementById("__gp_som_overlay")?.remove();
+      document.getElementById(overlayId)?.remove();
 
       const overlay = document.createElement("div");
-      overlay.id = "__gp_som_overlay";
+      overlay.id = overlayId;
       overlay.style.position = "fixed";
       overlay.style.inset = "0";
       overlay.style.pointerEvents = "none";
@@ -163,17 +172,15 @@ export async function captureSetOfMark(
 
       return collected;
     },
-    { containerSelector: options.containerSelector, maxCount: maxCandidates }
+    { containerSelector: options.containerSelector, maxCount: maxCandidates, overlayId }
   );
 
   let imageBytes: Buffer;
   try {
-    imageBytes = await page.screenshot({ type: "png", scale: "css" });
+    imageBytes = await page.screenshot({ type: "png", scale: "css", timeout: 5000 });
     atomicWriteFile(options.validateOutputPath?.(options.outputPath) ?? options.outputPath, imageBytes);
   } finally {
-    await page.evaluate(() => {
-      document.getElementById("__gp_som_overlay")?.remove();
-    });
+    await page.evaluate(id => document.getElementById(id)?.remove(), overlayId);
   }
 
   const annotated_image_sha256 = sha256Hex(imageBytes);

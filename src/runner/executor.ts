@@ -1,5 +1,5 @@
 import { installOriginGuard } from "./origin-guard.js";
-import { cleanupBindings, isFlowVariable, isRecordKey, priorCleanupKey, usesMarkerAsRecordKey } from "../../templates/support/http-recipes.js";
+import { cleanupBindings, isFlowVariable, isRecordKey, priorCleanupKey, usesMarkerAsRecordKey, validateHttpWriteRecipeParams } from "../../templates/support/http-recipes.js";
 import { buildLocatorFromSpec } from "./locator.js";
 import fs from "node:fs";
 import path from "node:path";
@@ -109,8 +109,12 @@ function compareExpected(comparator: AssertionSpec["comparator"], expected: unkn
 
 
 function matchesWatch(response: Response, watch: NetworkWatchSpec, origin: string): boolean {
-  const url = new URL(response.url());
-  return url.origin === origin && response.request().method() === watch.method &&
+  return matchesRequest(response.request(), watch, origin);
+}
+
+function matchesRequest(request: Request, watch: NetworkWatchSpec, origin: string): boolean {
+  const url = new URL(request.url());
+  return url.origin === origin && request.method() === watch.method &&
     new RegExp(watch.url_pattern).test(url.pathname + url.search);
 }
 
@@ -225,10 +229,10 @@ export async function executeApprovedPlan(options: ExecutePlanOptions): Promise<
   let evidenceDir: string;
   try {
     if (preflightErrors.length) throw new PolicyError(preflightErrors.join(" | "));
-    evidenceDir = ledger.beginRun(initial, plan, options.authAlias !== undefined
-      ? { authMode: "account_alias", authAlias: options.authAlias }
-      : { authMode: storageState ? "external_storage_state" : "none",
-        fingerprint: storageState && authFingerprint(plan.target.base_url, storageState) });
+    evidenceDir = ledger.beginRun(initial, plan, {
+      authMode: options.authAlias !== undefined ? "account_alias" : storageState ? "external_storage_state" : "none",
+      authAlias: options.authAlias, fingerprint: storageState && authFingerprint(plan.target.base_url, storageState)
+    });
   } catch (err) {
     if (!(err instanceof PolicyError)) throw err;
     return { ...initial, phase: "finalized", finished_at: new Date().toISOString(), overall_verdict: "BLOCKED",
@@ -258,13 +262,12 @@ export async function executeApprovedPlan(options: ExecutePlanOptions): Promise<
       writeIntents.push(intent);
       return intent;
     }
-    function commitIntent(intent: WriteIntentRecord, key: unknown) {
+    function commitIntent(intent: WriteIntentRecord, key: unknown, vars = runtimeVars) {
       if (isRecordKey(key)) intent.record_key ??= String(key);
       intent.record_key ??= markerKey;
-      if (genericCleanup) intent.cleanup_vars = cleanupBindings(scenario.cleanup.params?.path, scenario.cleanup.same_flow_var, runtimeVars);
+      if (genericCleanup) intent.cleanup_vars = cleanupBindings(scenario.cleanup.params?.path, scenario.cleanup.same_flow_var, vars);
       intent.status = scenario.cleanup.required ? "committed_pending_cleanup" : "committed";
       intent.updated_at = new Date().toISOString();
-      ledger.recordWriteIntent(runId, intent);
     }
     // Phase: setup preconditions
     let preflightFailure: string | undefined;
@@ -273,6 +276,7 @@ export async function executeApprovedPlan(options: ExecutePlanOptions): Promise<
       for (const [index, pre] of scenario.preconditions.entries()) {
         const kind = recipeKind(pre.recipe_id, customRecipes);
         if (!plan.allowed_recipes.includes(pre.recipe_id) || !kind || kind === "cleanup") throw new PolicyError("Setup recipe not authorized");
+        if (pre.recipe_id === "http.seed_json_post") validateHttpWriteRecipeParams("POST", recipeContext, pre.params ?? {}, PolicyError);
         const intent = kind === "seed" ? pendingIntent("setup:" + pre.recipe_id, undefined, index) : undefined;
         const out = await runRegisteredRecipe(
           pre.recipe_id,
@@ -304,6 +308,7 @@ export async function executeApprovedPlan(options: ExecutePlanOptions): Promise<
             getPathValue(out.data?._extracted_vars, scenario.cleanup.same_flow_var ?? "record_key") ?? out.data?.id :
             out.data?.record_key ?? out.data?.ruleId ?? out.data?.id;
           commitIntent(intent, key);
+          ledger.recordWriteIntent(runId, intent);
         }
       }
     } catch (err) {
@@ -336,14 +341,23 @@ export async function executeApprovedPlan(options: ExecutePlanOptions): Promise<
 
         // Passive network watch listener
         const watches: NetworkWatchSpec[] = scenario.network_watches ?? [];
-        type StepCapture = { events: CapturedNetworkEvent[]; parses: Promise<void>[]; step: SutStep; deadline: number; error?: string };
+        const keyNames = [cleanupVar, "record_key", "id", ...(genericCleanup ? [] : ["rule_id"])];
+        const capturesKey = (watch: NetworkWatchSpec) => keyNames.some(name => Object.hasOwn(watch.extract_vars ?? {}, name));
+        const writeWatches = watches.filter(w => !["GET", "HEAD", "OPTIONS"].includes(w.method));
+        type StepCapture = { events: CapturedNetworkEvent[]; writes: CapturedNetworkEvent[]; parses: Promise<void>[];
+          step: SutStep; deadline: number; awaiting: Set<Request>; error?: string };
         let active: StepCapture | undefined;
         const owners = new WeakMap<Request, StepCapture>();
-        page.on("request", request => { if (active) owners.set(request, active); });
+        page.on("request", request => {
+          if (!active) return;
+          owners.set(request, active);
+          if (active.step.is_write_action && writeWatches.some(w => matchesRequest(request, w, targetOrigin))) active.awaiting.add(request);
+        });
         page.on("response", response => {
           if (!active) return;
           const capture = active;
           const owner = owners.get(response.request());
+          owner?.awaiting.delete(response.request());
           const step = capture.step;
           const waitingFor = step.action === "wait_for_business_signal" &&
             (!step.wait_signal || step.wait_signal.kind === "response_watch") ? step.wait_signal?.watch_id ?? step.watch_id : undefined;
@@ -355,6 +369,7 @@ export async function executeApprovedPlan(options: ExecutePlanOptions): Promise<
             const event = { watch_id: watch.watch_id, method: watch.method, url: url.pathname + url.search,
               status: response.status(), extracted_vars: extracted };
             capture.events.push(event);
+            if (owner === capture && writeWatches.includes(watch)) capture.writes.push(event);
             const list = capturedWatchEvents.get(watch.watch_id) ?? [];
             list.push(event);
             capturedWatchEvents.set(watch.watch_id, list);
@@ -371,18 +386,17 @@ export async function executeApprovedPlan(options: ExecutePlanOptions): Promise<
 
         for (const step of scenario.sut_steps) {
           const stepStart = performance.now();
-          const capture: StepCapture = { events: [], parses: [], step, deadline: stepStart + (step.timeout_ms ?? 8000) };
+          const capture: StepCapture = { events: [], writes: [], parses: [], step, awaiting: new Set(), deadline: stepStart + (step.timeout_ms ?? 8000) };
           active = capture;
 
           // Write-intent WAL BEFORE executing a write UI action
           let activeIntent: WriteIntentRecord | undefined;
+          let priorKey: unknown;
           if (step.is_write_action) {
-            const extract = watches.find(w => w.watch_id === step.watch_id)?.extract_vars ?? {};
-            const capturesKey = [cleanupVar, "record_key", "id"].some(name => Object.hasOwn(extract, name));
-            const priorKey = genericCleanup && !capturesKey ? priorCleanupKey(writeIntents,
-              cleanupBindings(scenario.cleanup.params?.path, scenario.cleanup.same_flow_var, runtimeVars)) : undefined;
-            const key = genericCleanup ? (capturesKey ? undefined : priorKey ?? sameFlowVars[cleanupVar] ?? markerKey) :
+            priorKey = genericCleanup ? priorCleanupKey(writeIntents,
+              cleanupBindings(scenario.cleanup.params?.path, scenario.cleanup.same_flow_var, runtimeVars)) ?? sameFlowVars[cleanupVar] ?? markerKey :
               cleanupVar === "rule_id" ? getPathValue(runtimeVars.seed, "ruleId") : undefined;
+            const key = writeWatches.some(capturesKey) ? undefined : priorKey;
             activeIntent = pendingIntent(step.step_id, isRecordKey(key) ? String(key) : undefined);
             writeWindow = true;
           }
@@ -410,6 +424,10 @@ export async function executeApprovedPlan(options: ExecutePlanOptions): Promise<
           } catch {
             // Page might be closed/unnavigated
           }
+          if (capture.awaiting.size) {
+            await expect.poll(() => capture.awaiting.size, { timeout: Math.max(1, capture.deadline - performance.now()) })
+              .toBe(0).catch(() => { capture.error = "Missing same-step write response"; });
+          }
           active = undefined;
           await Promise.allSettled(capture.parses);
           if (capture.error) {
@@ -418,6 +436,7 @@ export async function executeApprovedPlan(options: ExecutePlanOptions): Promise<
           }
           stepRecord.record.duration_ms = Math.round(performance.now() - stepStart);
           if (capture.events.length) stepRecord.record.network_events = capture.events;
+          const beforeStep = { ...runtimeVars };
           for (const event of capture.events) {
             Object.assign(sameFlowVars, event.extracted_vars);
             Object.assign(runtimeVars, event.extracted_vars);
@@ -437,19 +456,29 @@ export async function executeApprovedPlan(options: ExecutePlanOptions): Promise<
               stopReason = "SIMULATED_CRASH_AFTER_SUBMIT";
               break;
             }
-            const confirmations = capture.events.filter(event => event.watch_id === step.watch_id &&
-              !["GET", "HEAD", "OPTIONS"].includes(event.method));
-            const confirmed = stepRecord.record.status === "PASS" && confirmations.length > 0 &&
-              confirmations.every(event => event.status >= 200 && event.status < 300);
-            if (confirmed) {
-              const fields = confirmations.at(-1)!.extracted_vars;
-              commitIntent(activeIntent, fields[cleanupVar] ?? fields.record_key ?? (genericCleanup ? undefined : fields.rule_id) ?? fields.id);
+            const targets = new Map<string, WriteIntentRecord>();
+            let uncertain = stepRecord.record.status !== "PASS" || !capture.writes.some(event => event.watch_id === step.watch_id);
+            for (const event of capture.writes) {
+              if (event.status < 200 || event.status >= 300) { uncertain = true; continue; }
+              const fields = event.extracted_vars;
+              const watch = writeWatches.find(w => w.watch_id === event.watch_id)!;
+              if (watch.watch_id !== step.watch_id && !capturesKey(watch)) continue;
+              const key = fields[cleanupVar] ?? fields.record_key ?? (genericCleanup ? undefined : fields.rule_id) ?? fields.id ??
+                (capturesKey(watch) ? undefined : priorKey);
+              const intent = { ...activeIntent };
+              commitIntent(intent, key, { ...beforeStep, ...fields });
+              if (scenario.cleanup.required && !intent.record_key) { uncertain = true; continue; }
+              targets.set(cleanupIdentity(intent), intent);
             }
-            if (!confirmed) {
-              activeIntent.status = "submit_outcome_unknown";
-              activeIntent.updated_at = new Date().toISOString();
-              activeIntent.reconciliation_note = "Write requires same-step 2xx write response evidence from watch_id";
-              ledger.recordWriteIntent(runId, activeIntent);
+            const obligations = Array.from(targets.values());
+            if (uncertain) obligations.unshift({ ...activeIntent, status: "submit_outcome_unknown",
+              updated_at: new Date().toISOString(), reconciliation_note: "Write requires same-step 2xx write response evidence from watch_id" });
+            for (const [i, intent] of obligations.entries()) {
+              if (i === 0) Object.assign(activeIntent, intent);
+              else { intent.intent_id += ":" + i; writeIntents.push(intent); }
+            }
+            ledger.recordWriteIntents(runId, obligations);
+            if (uncertain) {
               stopReason = stepRecord.record.error ?? activeIntent.reconciliation_note;
               break;
             }
@@ -552,7 +581,7 @@ export async function executeApprovedPlan(options: ExecutePlanOptions): Promise<
     const cleanupKey = sameFlowVars[cleanupVar] ?? markerKey;
     const cleanupTargets = new Map<string, { key: string; vars?: Record<string, string> }>();
     const cleanedTargets = new Set<string>();
-    if (genericCleanup) {
+    if (scenario.cleanup.required) {
       for (const intent of writeIntents) if (isRecordKey(intent.record_key)) {
         cleanupTargets.set(cleanupIdentity(intent), { key: intent.record_key, vars: intent.cleanup_vars });
       }
@@ -1050,6 +1079,7 @@ function cleanupIdentity(intent: WriteIntentRecord) {
  */
 export async function reconcileRunWriteIntents(params: RunAuthOptions & {
   useAccountAuth?: boolean;
+  rebindLegacyAuth?: boolean;
   ledger: WorkspaceLedger;
   runId: string;
   probeRecipeId: string;
@@ -1093,8 +1123,13 @@ export async function reconcileRunWriteIntents(params: RunAuthOptions & {
   if (snapshot.authMode === "account_alias" && (!snapshot.authAlias || authAlias !== snapshot.authAlias)) {
     throw new PolicyError("Reconciliation requires the original run's auth alias");
   }
-  if (snapshot.authMode === "external_storage_state" && (!auth || authAlias || !snapshot.fingerprint ||
-      snapshot.fingerprint !== authFingerprint(plan.target.base_url, auth))) {
+  const fingerprint = auth && authFingerprint(plan.target.base_url, auth);
+  if (params.rebindLegacyAuth && (snapshot.authMode !== "external_storage_state" || !params.storageStatePath || params.storageState || authAlias)) {
+    throw new PolicyError("Legacy auth recovery requires an external storage-state file");
+  }
+  const rebind = params.rebindLegacyAuth && snapshot.fingerprint === null;
+  if (snapshot.authMode !== "none" && (!fingerprint || (snapshot.authMode === "external_storage_state" && authAlias) ||
+      (!rebind && snapshot.fingerprint !== fingerprint))) {
     throw new PolicyError("Reconciliation requires the original target-origin session identity");
   }
   if (snapshot.authMode === "none" && auth) throw new PolicyError("Unverified reconciliation identity");
@@ -1121,6 +1156,7 @@ export async function reconcileRunWriteIntents(params: RunAuthOptions & {
   ledger.beginReconciliation(runId, plan, marker);
   const heartbeat = setInterval(() => ledger.heartbeat(runId), 15_000).unref();
   try {
+    if (rebind) ledger.bindLegacyExternalAuth(run, fingerprint!);
     const cleanup = new Map<string, WriteIntentRecord[]>();
     const context = (key?: string | null, name?: string, vars?: Record<string, string>) => ({ baseUrl: plan.target.base_url, runMarker: marker, plan,
       vars: { rule_id: key, ...(name && isFlowVariable(name) && { [name]: key }), ...vars, record_key: key, run_marker: marker },
@@ -1136,11 +1172,10 @@ export async function reconcileRunWriteIntents(params: RunAuthOptions & {
           (!scenario.cleanup.same_flow_var || a.same_flow_var === scenario.cleanup.same_flow_var));
         const probe = (byMarker && !supportsMarkerLookup(probeRecipeId, customRecipes)) || (genericProbe && !assertion) ? undefined :
           await runRegisteredRecipe(probeRecipeId, assertion ?
-            { ...context(intent.record_key, assertion.same_flow_var, intent.cleanup_vars),
+            { ...context(intent.record_key, assertion.same_flow_var, intent.cleanup_vars), reconciliation: true,
               sameFlowKey: intent.cleanup_vars?.[assertion.same_flow_var!] ?? intent.record_key } : context(intent.record_key),
             assertion ? assertion.probe_params : { ruleId: intent.record_key, runMarker: marker, setup: intent.step_id.startsWith("setup:") }, customRecipes)
-            .then(out => genericProbe && out.ok && out.data && typeof out.data === "object" && !Array.isArray(out.data) && !Object.hasOwn(out.data, "exists")
-              ? { ...out, data: { exists: true } } : out)
+            .then(out => genericProbe ? { ...out, data: { exists: out.resourceExists } as Record<string, unknown> } : out)
             .catch(error => ({ ok: false, data: undefined, error: String(error) }));
         if (byMarker && (!probe?.ok || typeof probe.data?.exists !== "boolean")) {
           ledger.recordWriteIntent(runId, { ...intent, status: intent.status === "reconciled_exists_pending_cleanup" ? intent.status : "submit_outcome_unknown",

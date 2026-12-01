@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
+import { linkSync, mkdtempSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
@@ -35,6 +35,29 @@ test("discovery rejects conflicting auth, missing workspaces, invalid protocols 
   ] as const) {
     assert.equal(await runCli(["map", "discover", "--url", "https://example.test", ...args], () => {}), status);
   }
+});
+
+test("som capture rejects ledger files, managed directories and aliased outputs before browser launch", async () => {
+  const { ws, cli } = workspace();
+  new WorkspaceLedger(ws).close();
+  const db = join(ws, "state.sqlite"), original = readFileSync(db), modified = statSync(db).mtimeMs;
+  const png = join(ws, "capture.png"), json = join(ws, "manifest.json");
+  const capture = (output: string, manifest = json) => cli(11, "som", "capture", "--url", "https://example.test",
+    "--output", output, "--manifest-out", manifest);
+  await capture(db);
+  await capture(png, db);
+  assert.equal(statSync(db).mtimeMs, modified);
+  assert.deepEqual(readFileSync(db), original);
+  for (const root of ["auth", "specs", "maps", "plans", "runs", "prd", "explore", "repairs", "reports", "bugs", "testability"]) {
+    await capture(join(ws, root, "shot.png"));
+    await capture(png, join(ws, root, "manifest.json"));
+  }
+  await capture(join(ws, "state.sqlite-old.png"));
+  await capture(join(ws, "wrong.jpg"));
+  await capture(png, join(ws, "wrong.txt"));
+  writeFileSync(png, "fixture"); linkSync(png, json);
+  await capture(png, json);
+  assert.equal(readFileSync(png, "utf8"), "fixture");
 });
 
 test("CLI strips real plan approvals, binds approval to the current digest, and exits with contract codes", async () => {

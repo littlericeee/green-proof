@@ -87,7 +87,11 @@ writeOutcomeUnknown = false;`;
 expect(response.ok(), "Seed failed").toBe(true);
 const seed = await response.json();
 runtimeVars.seed = seed;
-runtimeVars.rule_id = sameFlowVars.rule_id = requireKey(seed.ruleId, "seed.ruleId");`;
+runtimeVars.rule_id = sameFlowVars.rule_id = requireKey(seed.ruleId, "seed.ruleId");${cleanup.required && cleanup.recipe_id === "rule_builder.cleanup_rule" ? "\nrememberRecord(seed.ruleId);" : ""}`;
+}
+
+function tracksRecords(cleanup: ScenarioContract["cleanup"]) {
+  return cleanup.required && ["http.cleanup_delete", "rule_builder.cleanup_rule"].includes(cleanup.recipe_id ?? "");
 }
 
 function uiStepSource(step: SutStep, cleanup: ScenarioContract["cleanup"]) {
@@ -134,11 +138,13 @@ await page.waitForFunction(el => el.isConnected && el.getAttribute("aria-busy") 
       }
       break;
   }
-  let execute = `await network.step(${step.timeout_ms ?? 8000}, ${literal(step.watch_id)}, ${!!step.is_write_action}, ${literal(waitFor)}, async (remaining) => {\n${indent(action)}\n});`;
-  if (step.is_write_action && cleanup.required && cleanup.recipe_id === "http.cleanup_delete") {
-    const name = literal(cleanup.same_flow_var ?? "record_key");
-    execute = "const fields = " + execute + `\nrememberRecord(fields?.[${name}] ?? fields?.record_key ?? fields?.id, true);`;
-  }
+  const name = literal(cleanup.same_flow_var ?? (cleanup.recipe_id === "rule_builder.cleanup_rule" ? "rule_id" : "record_key"));
+  const remember = step.is_write_action && tracksRecords(cleanup) ? `, (fields, watch) => {
+  const reuse = ![${name}, "record_key", "id"].some(k => Object.hasOwn(watch.extract_vars ?? {}, k));
+  if (watch.watch_id !== ${literal(step.watch_id)} && reuse) return;
+  rememberRecord(fields[${name}] ?? fields.record_key ?? fields.id, reuse, { ...runtimeVars, ...fields });
+}` : "";
+  const execute = `await network.step(${step.timeout_ms ?? 8000}, ${literal(step.watch_id)}, ${!!step.is_write_action}, ${literal(waitFor)}, async (remaining) => {\n${indent(action)}\n}${remember});`;
   return testStep(step.step_id + " " + step.action, step.is_write_action ?
     "writeOutcomeUnknown = true;\ninWriteStep = true;\ntry {\n" + indent(execute) +
     "\n} finally { inWriteStep = false; }\nwriteOutcomeUnknown = false;" : execute);
@@ -258,18 +264,20 @@ function httpUrl(base: string) {
 }
 
 function cleanupSource(cleanup: ScenarioContract["cleanup"]) {
-  if (cleanup.recipe_id === "http.cleanup_delete") {
-    return `if (!records.size) rememberRecord(undefined, true);
-for (const { record_key, cleanup_vars } of records.values()) {
-  const out = await runHttpWriteRecipe("DELETE", { ...await recipeContext(), vars: cleanup_vars, sameFlowKey: record_key,
+  if (!tracksRecords(cleanup)) return todo("cleanup", cleanup.recipe_id);
+  const remove = cleanup.recipe_id === "http.cleanup_delete" ? `const out = await runHttpWriteRecipe("DELETE", { ...await recipeContext(), vars: cleanup_vars, sameFlowKey: record_key,
     sameFlowVarName: ${literal(cleanup.same_flow_var)} }, ${literal(cleanup.params ?? {})});
-  if (!out.ok) throw new Error(out.error ?? "Cleanup failed");
-}`;
-  }
-  if (cleanup.recipe_id !== "rule_builder.cleanup_rule") return todo("cleanup", cleanup.recipe_id);
-  return `const ruleId = requireKey(sameFlowVars[${literal(cleanup.same_flow_var ?? "rule_id")}] ?? runtimeVars.rule_id, "cleanup rule_id");
-const response = await request.delete(\`\${API_BASE_URL}/api/rules/\${encodeURIComponent(ruleId)}?runMarker=\${encodeURIComponent(runMarker)}\`, { maxRedirects: 0 });
-expect(response.status() < 300 || response.status() === 404, "Per-record cleanup failed").toBe(true);`;
+if (!out.ok) throw new Error(out.error ?? "Cleanup failed");` :
+    `const response = await request.delete(\`\${API_BASE_URL}/api/rules/\${encodeURIComponent(record_key)}?runMarker=\${encodeURIComponent(runMarker)}\`, { maxRedirects: 0 });
+expect(response.ok() || response.status() === 404, "Per-record cleanup failed").toBe(true);`;
+  return `if (!records.size) rememberRecord(undefined, true);
+const failures: string[] = [];
+for (const { record_key, cleanup_vars } of records.values()) {
+  try {
+${indent(remove, 4)}
+  } catch (error) { failures.push(record_key + ": " + String(error)); }
+}
+if (failures.length) throw new Error(failures.join("\\n"));`;
 }
 
 export function exportSealedScenarioToPlaywright(options: SpecExportOptions): SpecExportResult {
@@ -306,7 +314,7 @@ export function exportSealedScenarioToPlaywright(options: SpecExportOptions): Sp
     ...scenario.sut_steps.map(step => uiStepSource(step, scenario.cleanup)), ...scenario.assertions.map(assertionSource)
   ].join("\n\n");
   const cleanup = `if (writeOutcomeUnknown) {
-  const recordKey = sameFlowVars[${literal(scenario.cleanup.same_flow_var ?? "record_key")}] ?? runtimeVars.rule_id ?? "(unknown)";
+  const recordKey = ${tracksRecords(scenario.cleanup) ? 'Array.from(records.values(), r => r.record_key).join(", ") || ' : ""}(sameFlowVars[${literal(scenario.cleanup.same_flow_var ?? "record_key")}] ?? runtimeVars.rule_id ?? "(unknown)");
   const message = "Reconciliation required; record preserved. runMarker=" + runMarker + ${literal(scenario.cleanup.recipe_id === "http.cleanup_delete" ? " recordKey=" : " ruleId=")} + recordKey;
   test.info().annotations.push({ type: "reconciliation-required", description: message });
   console.warn(message);
@@ -358,11 +366,11 @@ try {\n${indent(actions)}\n} catch (err) {
         allowed_recipes: plan!.allowed_recipes, cleanup_authorized: plan!.cleanup_authorized
       })} });`
     ] : []),
-    ...(scenario.cleanup.required && scenario.cleanup.recipe_id === "http.cleanup_delete" ? [
+    ...(tracksRecords(scenario.cleanup) ? [
       '  const records = new Map<string, { record_key: string; cleanup_vars: Record<string, string> }>();',
-      '  function rememberRecord(key: unknown, reuse = false) {',
-      `    const cleanup_vars = cleanupBindings(${literal(scenario.cleanup.params?.path)}, ${literal(scenario.cleanup.same_flow_var)}, runtimeVars);`,
-      `    if (reuse) key ??= priorCleanupKey(records.values(), cleanup_vars) ?? sameFlowVars[${literal(scenario.cleanup.same_flow_var ?? "record_key")}];`,
+      '  function rememberRecord(key: unknown, reuse = false, vars = runtimeVars) {',
+      `    const cleanup_vars = cleanupBindings(${literal(scenario.cleanup.params?.path)}, ${literal(scenario.cleanup.same_flow_var)}, vars);`,
+      `    if (reuse) key ??= priorCleanupKey(records.values(), cleanup_vars) ?? vars[${literal(scenario.cleanup.same_flow_var ?? (scenario.cleanup.recipe_id === "rule_builder.cleanup_rule" ? "rule_id" : "record_key"))}];`,
       `    const record_key = requireKey(${usesMarkerAsRecordKey(scenario.cleanup.params?.path, scenario.cleanup.same_flow_var) ? "key ?? runMarker" : "key"}, "cleanup record_key");`,
       '    records.set(canonical([record_key, cleanup_vars]), { record_key, cleanup_vars });',
       '  }'

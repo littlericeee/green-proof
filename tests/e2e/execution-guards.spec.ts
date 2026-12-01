@@ -1,5 +1,5 @@
 import { execFile, spawn } from "node:child_process";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, writeFileSync } from "node:fs";
 import { createServer, type RequestListener } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -217,6 +217,32 @@ test("failed normal cleanup blocks admission and is retried for its captured bus
       probeRecipeId: "rule_builder.probe_by_marker", cleanupRecipeId: "rule_builder.cleanup_rule" });
     expect(result.reconciled[0]?.status).toBe("reconciled_cleaned");
     expect(site.deletes()).toBe(1);
+  } finally { f.ledger.close(); await site.close(); }
+});
+
+test("importing another session over an alias cannot clean that account's record", async ({ browser }) => {
+  const accountB = new Set([marker]);
+  let requestsB = 0;
+  const site = await app({ failFirstDelete: true });
+  const f = fixture(site.url);
+  const state = (value: string) => ({ cookies: [{ name: "member", value, domain: new URL(site.url).hostname, path: "/" }], origins: [] });
+  site.server.prependListener("request", req => {
+    if (req.headers.cookie !== "member=account-b") return;
+    requestsB++;
+    if (req.method === "DELETE") accountB.delete(marker);
+  });
+  try {
+    saveAuthProfileData(f.ledger, f.plan.account_alias, state("account-a"));
+    const run = await executeApprovedPlan({ ...f, browser, controlMap: f.map, runId: "alias-swap", authAlias: f.plan.account_alias });
+    expect(run.write_intents[0]?.status).toBe("committed_pending_cleanup");
+    const ws = f.ledger.workspacePath, file = join(ws, "synthetic-b.json");
+    writeFileSync(file, JSON.stringify(state("account-b")));
+    expect(await runCli(["auth", "import", file, "--workspace", ws, "--alias", f.plan.account_alias], () => {})).toBe(0);
+    expect(await runCli(["run", "reconcile", "--workspace", ws, "--run-id", run.run_id, "--use-account-auth",
+      "--probe-recipe", "rule_builder.probe_by_marker", "--cleanup-recipe", "rule_builder.cleanup_rule"], () => {})).toBe(11);
+    expect(requestsB).toBe(0);
+    expect(accountB.has(marker)).toBe(true);
+    expect(f.ledger.getWriteIntents(run.run_id)[0]?.status).toBe("committed_pending_cleanup");
   } finally { f.ledger.close(); await site.close(); }
 });
 

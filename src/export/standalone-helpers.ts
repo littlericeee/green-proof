@@ -142,19 +142,27 @@ function requireKey(value: unknown, label: string): string {
 export const networkHelpers = String.raw`
 type Watch = { watch_id: string; method: string; url_pattern: string; extract_vars?: Record<string, string> };
 type Captured = { watch: Watch; status: number; sameStep: boolean; fields: Promise<Vars> };
-type Capture = { waitFor?: string; events: Captured[] };
+type Capture = { waitFor?: string; events: Captured[]; write: boolean; awaiting: Set<object> };
 
 function observeNetwork(page: Page, watches: Watch[], runtimeVars: Vars, sameFlowVars: Vars) {
   const origin = new URL(BASE_URL).origin;
   const owners = new WeakMap<object, Capture>();
   const history = new Map<string, Captured>();
+  const writeWatches = watches.filter(w => !["GET", "HEAD", "OPTIONS"].includes(w.method));
   let active: Capture | undefined;
-  page.on("request", req => { if (active) owners.set(req, active); });
+  page.on("request", req => {
+    if (!active) return;
+    owners.set(req, active);
+    const url = new URL(req.url());
+    if (active.write && url.origin === origin && writeWatches.some(w => req.method() === w.method && new RegExp(w.url_pattern).test(url.pathname + url.search)))
+      active.awaiting.add(req);
+  });
   page.on("response", response => {
     if (!active) return;
     const url = new URL(response.url());
     if (url.origin !== origin) return;
     const req = response.request();
+    active.awaiting.delete(req);
     for (const watch of watches) {
       if (owners.get(req) !== active && active.waitFor !== watch.watch_id) continue;
       if (req.method() !== watch.method || !new RegExp(watch.url_pattern).test(url.pathname + url.search)) continue;
@@ -172,8 +180,9 @@ function observeNetwork(page: Page, watches: Watch[], runtimeVars: Vars, sameFlo
     }
   });
   async function step(timeout: number, watchId: string | undefined, write: boolean, waitFor: string | undefined,
-                      action: (remaining: () => number) => Promise<void>) {
-    const capture: Capture = { events: [], waitFor };
+                      action: (remaining: () => number) => Promise<void>,
+                      remember?: (fields: Vars, watch: Watch) => void) {
+    const capture: Capture = { events: [], waitFor, awaiting: new Set(), write };
     const deadline = performance.now() + timeout;
     const remaining = () => Math.max(1, Math.ceil(deadline - performance.now()));
     active = capture;
@@ -181,27 +190,34 @@ function observeNetwork(page: Page, watches: Watch[], runtimeVars: Vars, sameFlo
       await action(remaining);
       if (waitFor) await expect.poll(() => history.has(waitFor), { timeout: remaining() }).toBe(true);
       else if (watchId) await expect.poll(() => capture.events.some(e => e.watch.watch_id === watchId), { timeout: remaining() }).toBe(true);
-      if (capture.events.some(event => [502, 503, 504].includes(event.status))) throw new Error("Environment failure in watched response");
-      if (write) {
-        const evidence = capture.events.filter(e => e.sameStep && e.watch.watch_id === watchId && !["GET", "HEAD", "OPTIONS"].includes(e.watch.method));
-        expect(evidence.length, "Write requires a same-step write response").toBeGreaterThan(0);
-        expect(evidence.every(e => e.status >= 200 && e.status < 300)).toBe(true);
-      }
-    } finally { active = undefined; }
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    try {
-      const fields = await Promise.race([
-        Promise.all(capture.events.map(e => e.fields)),
-        new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("Watched response body timed out")), remaining()); })
-      ]);
-      for (const values of fields) {
-        const marker = runtimeVars.run_marker;
-        Object.assign(runtimeVars, values);
-        runtimeVars.run_marker = marker;
-        Object.assign(sameFlowVars, values);
-      }
-      return capture.events.findLast(e => e.sameStep && e.watch.watch_id === watchId)?.fields;
-    } finally { clearTimeout(timer); }
+      if (capture.awaiting.size) await expect.poll(() => capture.awaiting.size, { timeout: remaining() }).toBe(0);
+    } finally {
+      active = undefined;
+      const confirmations = capture.events.filter(e => e.sameStep && writeWatches.includes(e.watch));
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const parsed = await Promise.race([
+          Promise.allSettled(capture.events.map(async event => {
+            const values = await event.fields;
+            if (confirmations.includes(event) && event.status >= 200 && event.status < 300) remember?.(values, event.watch);
+            return values;
+          })),
+          new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("Watched response body timed out")), remaining()); })
+        ]);
+        for (const result of parsed) {
+          if (result.status === "rejected") throw result.reason;
+          const marker = runtimeVars.run_marker;
+          Object.assign(runtimeVars, result.value);
+          runtimeVars.run_marker = marker;
+          Object.assign(sameFlowVars, result.value);
+        }
+        if (capture.events.some(event => [502, 503, 504].includes(event.status))) throw new Error("Environment failure in watched response");
+        if (write) {
+          expect(confirmations.some(e => e.watch.watch_id === watchId), "Write requires a same-step write response").toBe(true);
+          expect(confirmations.every(e => e.status >= 200 && e.status < 300)).toBe(true);
+        }
+      } finally { clearTimeout(timer); }
+    }
   }
   return { history, step };
 }

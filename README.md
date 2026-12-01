@@ -8,159 +8,153 @@
 [![Agent Skill](https://img.shields.io/badge/Agent-Skill-0ea5e9.svg)](SKILL.md)
 [![Hooks: Codex & Claude Code](https://img.shields.io/badge/Hooks-Codex%20%26%20Claude%20Code-7c3aed.svg)](hooks/hooks.json)
 [![LLM Agnostic](https://img.shields.io/badge/LLM-Agnostic-6366f1.svg)](#安装)
-[![Node 22+](https://img.shields.io/badge/Node-22.5%2B-15803d.svg)](package.json)
+[![Node 22.13+](https://img.shields.io/badge/Node-22.13%2B-15803d.svg)](package.json)
 [![TypeScript + Playwright](https://img.shields.io/badge/TypeScript-Playwright%20Test-2d79c7.svg)](package.json)
 [![CI](https://github.com/littlericeee/green-proof/actions/workflows/ci.yml/badge.svg)](.github/workflows/ci.yml)
 
 <br>
 
-帮 AI Agent 在复杂 Web 系统里完成探站建图、契约封存、真假绿核验、受控定位修复，并导出可脱离工具独立运行的 `.spec.ts` 和单文件离线 HTML 报告。
+帮 AI Agent 在复杂 Web 系统里只读探站、封存验收契约、核验全栈真绿并做受控定位修复，最终导出独立可运行的 Playwright 测试和单文件离线报告。
 
-**18 组 CLI 命令 · 3 级控件定位 + SoM 局部降级 · 7 个跨宿主 Hooks · 零额外外部工具依赖**
+**19 组 CLI 命令 · 交互式只读探索 · 三级定位与局部视觉兜底 · 7 个跨宿主 Hooks · 零额外外部依赖**
 
-[English](README_EN.md) · [解决什么问题](#解决什么问题) · [核心能力](#核心能力) · [效果展示](#效果展示) · [安装](#安装) · [对话用法](#对话用法) · [系统架构](#系统架构) · [CLI 示例](#离线验证与-cli-完整示例) · [设计取舍](#几个关键取舍) · [参与贡献](CONTRIBUTING.md)
+[English](README_EN.md) · [解决什么问题](#解决什么问题) · [差异对比](#和常见-ai-浏览器测试的区别) · [核心能力](#核心能力) · [效果展示](#效果展示) · [安装](#安装) · [对话用法](#对话用法) · [设计取舍](#几个关键取舍) · [参与贡献](CONTRIBUTING.md)
 
 </div>
 
 ## 解决什么问题
 
-给多层级条件树、无文字纯图标按钮、异步级联表单或跨页建单系统做发版前 E2E 回归时，直接让浏览器 Agent 写脚本和自动修复，很快会碰到五个实际问题：
+给规则引擎、审批工作台、多层级条件树或运营后台这类复杂 Web 系统做发版前回归时，只靠提示词驱动浏览器 Agent，很快会遇到五个问题：
 
-- 界面改版或业务出 Bug 时，Agent 为了让红灯变绿，顺手放宽断言、改预期值、加 `force: true` 或跳过失败步骤，把真实产品缺陷修成假绿。
-- 页面弹出绿色“保存成功”提示且接口返回 HTTP 200，后端数据却挂到了错误的父节点或没有落库；只看截图和界面文案会给出误判 `PASS`。
-- 遗留页面里有很多缺少 `data-testid`、`aria-label` 和按钮文字的纯图标按钮，纯静态定位器一改样式就碎，全量切视觉代理又慢、贵，还容易点错相邻节点的同形图标。
-- 点击提交后进程异常退出，服务端状态不明；直接重跑会写重复脏数据，盲目清理又可能误删其他记录。
-- 进一个新业务系统要先配登录态、翻几十页 PRD、手扒页面控件，跑完还得人工整理能放进 CI 的 `.spec.ts` 和验收材料。
+- 界面改版或业务出 Bug 时，Agent 为了让红灯变绿，常会顺手放宽断言、改预期值或跳过失败步骤，把真缺陷修成假绿。
+- 页面弹出绿色“保存成功”且接口返回 200，后端却把数据写进了错误分组或没落库，只看截图会误判通过。
+- 遗留页面满是无文字、无标签的纯图标按钮，静态选择器一改就碎，全量上视觉大模型又慢、贵，还容易点错相邻行。
+- 提交后进程崩溃或清理失败时，服务端状态不明，直接重跑会造脏数据，盲目清理又可能误删其他记录。
+- 接入新系统还要手动处理登录、翻几十页 PRD、逐个点开页签和弹窗摸清控件，跑完再人工整理成 CI 测试。
 
-`green-proof` 把容易失控的环节从提示词挪到外置 SQLite 状态库、JSON Schema 契约、受限 Playwright 执行器和 7 事件 Hooks 里。运行时只依赖 `@playwright/test`、`ajv`、`ajv-formats` 以及 Node 22 内置的 `node:sqlite` 和 `node:zlib`，不需要额外安装第三方 Skill 或外部 CLI。
+`green-proof` 把容易失控的环节从提示词挪到了外置账本、结构化契约、受限执行器和生命周期 Hooks 里。运行时只依赖 Playwright Test、JSON Schema 校验和 Node 22.13+ 内置能力，不用装额外插件。
+
+## 和常见 AI 浏览器测试的区别
+
+| 维度 | 常见浏览器 Agent / 自愈脚本 | `green-proof` |
+|---|---|---|
+| **失败后怎么修** | 直接改测试脚本，容易放宽断言掩盖真 Bug | 预期和定位物理拆开；验收场景封存不可改，修复仅限单个控件定位，且须通过正反复验与审批 |
+| **怎么判定通过** | 看到界面提示或截图一致就报绿 | UI 操作、网络监听、后端只读回读与按记录清理同流关联，缺一环都不放行 |
+| **遗留无字图标** | 纯静态易碎，全量视觉又慢又易点错兄弟行 | 默认零模型语义与容器定位，仅在遗留图标局部触发视觉兜底，并自动产出前端改造清单 |
+| **写操作崩溃** | 直接重跑写脏数据，或盲目删错记录 | 写前先登记意图，中断或清理失败先锁住新运行，查明状态并清理干净再解锁 |
+| **新站冷启动** | 静态爬链看不到页签弹窗，开放代理又易误写 | 提供独立常驻的只读探索会话，支持点开页签、弹窗和异步树，双层拦写并自动脱敏 |
 
 ## 核心能力
 
-### 1. 封存验收意图与受控定位修复
+### 1. 封存验收意图，把“防刷绿”写进代码边界
 
-业务预期和页面定位拆成两份独立契约，存放在仓库之外的外部工作区 `state.sqlite` 中：
+`green-proof` 把“业务该怎么验”和“按钮在页面哪里”拆成两份独立契约，统一存在代码仓之外的外部工作区里。
 
-- `Scenario` 封存前置条件、受限 UI 动作列表（每步强制 `must_use_ui: true`）、被动网络监听、UI / Network / Backend 三通道断言和清理规则，写入规范化 JSON 的 SHA-256 摘要及独立 SQLite `digest` 列。同版本不允许覆写，修改预期必须升版并重新审查。
-- `ControlMap` 单独版本化，负责容器定位、父节点模板（如 `[data-node-id="${node_id}"]`）和单个控件定位器。
-- `RepairProposal` 只能替换 `ControlMap` 里一个已有 `control_id` 的定位器。代码层拦截任何改动断言、预期值、`force`、`skip` 或针对 `product` 归因缺陷的修复请求。修复提案必须先用 `run exec --proposal-id` 跑通正例（良性改版恢复 `PASS`）和反例（同改版叠加真实业务 Bug 仍报 `FAIL / product`），经 `repair verify` 和 `repair approve` 核验后才能晋升为新版本。
+- **场景封存不可覆写**：验收步骤、断言和清理规则封存后锁死，改预期必须新建版本并重新审查；仓库自带 4 套起步模板，新项目直接改写即可上手。
+- **失败先归因，产品缺陷禁修定位**：自动区分环境故障、产品缺陷、定位漂移与状态不明。产品缺陷直接入 Bug 台账，程序层面拒绝任何定位修改。
+- **仅定位修复 + 正反复验**：修复提案只允许替换一个已有控件的定位器，导入前拦截任何夹带改动断言的字段；晋升前必须证明“纯改版恢复通过，改版叠加真缺陷仍报失败”，再经人工审批生效。
 
-### 2. 三级定位级联、局部 Set-of-Mark 降级与可测性反哺
+### 2. 全栈真绿核验、写前记账与崩溃先对账
 
-常规回归默认走零模型调用的 Tier 1 语义定位（`testid` / `role` / `label`）和 Tier 2 容器限定 DOM。遇到无文字、无 `aria-label` 的遗留图标按钮时，在 `RunPlan` 显式允许 `playwright_with_som` 的前提下局部触发 Tier 3 Set-of-Mark（SoM）：
+不拿截图当真相，也不拿未知写入冒险重试。
 
-- 在目标容器内临时渲染带编号的红框（`#1`、`#2`…），以 `scale="css"` 截存标注图并记录 SHA-256，移除叠加层后再点击。
-- 点击前先校验候选控件的祖先节点身份（选错兄弟节点直接报 `SOM_WRONG_NODE_REJECTED`），再通过 `document.elementFromPoint` 复核实时坐标对应的 DOM 和图标指纹（异步重排导致移位则报 `SOM_STALE_COORDINATES`）。
-- 每次触发 SoM 降级或出现定位零匹配、多匹配歧义，都会自动汇总到 `testability/debt.md`，给出路由、控件 ID、截图路径和建议补齐的 `data-testid` / `aria-label`，方便前端逐步把高成本遗留页改成零 Token 的 Tier 1 回归。
+- **四环同流绑定**：全栈通过必须同时具备真实 UI 步骤、本次尝试捕获的同流业务键、通过的后端只读回读和已完成的同步清理。否定断言会核查全部匹配元素，不再只看第一个。
+- **授权锁定与并发隔离**：外部计划导入时一律清空预填审批，审批同时绑定范围与有效期；所有运行拦截 WebSocket，浏览器写请求只能在已记账的写步骤窗口内发出，防止表单自动保存悄然绕过账本。
+- **中断先对账再解锁**：前置造数与界面提交都会先记下写意图，并区分服务端真实主键与运行标记。进程崩溃或清理失败后会阻断新运行，核验原登录账号身份并完成清理后才放行。
 
-### 3. 内建登录态、零依赖 PRD 索引与只读探站建图
+### 3. 交互式只读探索与分层定位
 
-冷启动阶段的能力直接内置在 CLI 里，无需搭配外部工具：
+既能深入复杂后台摸清交互态控件，又能让日常回归保持零模型开销。
 
-- **登录态管理（`auth login / import / list / delete`）**：直接拉起 Playwright 浏览器支持人工扫码、SSO 或 2FA 登录（含 `indexedDB: true`，仅确认真实回车行，拒绝空 stdin EOF 覆盖），也支持按 `--wait-url` 回调自动保存。会话以 POSIX `0600` 权限存在外部工作区 `auth/<alias>.json`，命令输出只返回脱敏元数据，不打印 cookie 或 token。执行前直接把校验后的内存快照传给浏览器，避免二次打开路径的 TOCTOU 竞态；`run exec` 和 `run reconcile` 强制校验与 `RunPlan.account_alias` 一致，HTTP 配方同步携带同源非分区 Cookie。
-- **按模块 PRD 索引（`prd import / list / read / search`）**：利用 Node 内置 `node:zlib` 和 SQLite FTS5，原生解析 `.md`、`.txt`、`.html`（自动识别 UTF-8 / UTF-16 BOM）和 `.docx`（限制原始输入与解压正文 XML 各不超过 20 MiB 防 zip-bomb）。Agent 先用 `prd list` 看章节大纲，再按关键词搜索或用 `prd read --max-chars` 读取受限片段；每次读取与搜索均附带 `trust_level: "untrusted_reference"` 声明，防止需求正文夹带指令改写封存断言。
-- **只读探站建图（`map discover`）**：导航前安装只读同源守卫，中止所有非 `GET` / `HEAD` / `OPTIONS` 请求、WebSocket 和跨源重定向，跳过中英文及查询参数形式的退出、删除链接，支持单页或受控多页 BFS 并保留 SPA 哈希路由（如 `#/orders`）。扫描结果直接产出通过 Schema 校验的 `ControlMap` 初稿，检查容器内定位器唯一性，并把无标签纯图标按钮提前标为 `tier3_som_visual` 与可测性欠债候选。
+| 阶段 / 层级 | 怎么工作 | 解决什么痛点 |
+|---|---|---|
+| **交互式只读探索** | 轻量监护进程保活受控浏览器，经签名本地队列跨多轮命令点开页签、弹窗、异步树与只读筛选，空闲自动回收 | 突破静态爬链盲区，同时靠网络层 + 动作层双层防误写、预算折叠长表并自动脱敏，不碰正式测试账本 |
+| **Tier 1 / 2 常规回归** | 优先走测试标识、无障碍角色、表单标签与容器限定 DOM 定位 | 零模型调用、稳定快速，占绝大多数常规回归步骤 |
+| **Tier 3 局部视觉兜底** | 仅在审批允许的无字遗留图标上触发，严格校验唯一容器、父节点归属与实时落点，私密模式在独立画布绘制 | 绕过无语义图标瓶颈且零外部模型调用，避免误点相邻行或泄露视口外私密画面 |
+| **可测性欠债反哺** | 每次视觉降级或定位歧义自动登记路由、控件、截图与建议补齐的标识 | 帮前端逐个补齐测试标识，让套件越跑越稳、成本越跑越低 |
 
-### 4. 同流证据关联、崩溃先对账与独立 `.spec.ts` 导出
+### 4. 开箱即用的冷启动与交付工具箱
 
-- **全栈真绿门禁**：`fullstack` 场景必须具备验证过的 UI 步骤、本次尝试捕获到的同流关联键（`same_flow_var`）、通过的后端只读回读探针、完整的封存摘要以及已执行的按记录清理，缺一不可。
-- **崩溃先对账（`run reconcile`）**：写入动作执行前先在 SQLite 记录 `pending` 写意图以及含认证来源的不可变计划快照。若提交过程中进程异常中断，新运行会被阻断，直到调用 `run reconcile` 用批准的只读探针查明落库状态并完成清理；原运行带认证时，对账拒绝匿名回退。
-- **确定性 `.spec.ts` 导出（`spec export`）**：不调大模型，核验 JSON 封条与 SQLite 独立 `digest` 列后，编译出不依赖 `green-proof` 运行时的标准 `@playwright/test` 文件（含网络监听、同流后端回读、`try / finally` 清理和独立 UUID `runMarker`）。含写入或清理的场景导出时必须绑定已审批的 `sandbox_fixed --plan-id`；加上 `--strict-deterministic` 可在仍存在 Tier 3 SoM 依赖时阻止导出。
+所有准备、记忆与交付环节均内置在 CLI 中，无额外外部插件依赖：
+
+| 能力 | 做什么 |
+|---|---|
+| **静态只读爬站** | 多页只读扫描（支持单页应用前端路由），按树/表行模板去重后再计配额，提前标出无字图标债务 |
+| **内建登录态** | 扫码 / SSO / 回调自动保存至仓外私有目录，仅输出脱敏元数据，运行中自动同步最新 Cookie |
+| **按模块 PRD 索引** | 原生解析 Markdown、TXT、HTML、Word（`.docx`）做中英文全文检索，召回片段显式标为不可信参考 |
+| **通用 REST 配方** | 内置 JSON 造数、只读回读与按记录删除配方，运行器与导出脚本共用同一实现，防误删整表 |
+| **独立测试导出** | 零模型把封存场景编译成脱离本工具的标准 Playwright `.spec.ts`，直接放进 CI 反复执行 |
+| **错题本与变更选测** | 本地全文错题本按路由与构建号召回；按 Git 变更挑最小回归集，改到核心目录自动回退全量 |
+| **单文件离线报告** | 一键产出 Markdown 报告、内嵌截图且带筛选的单文件 HTML 报告、Bug 台账和前端改造清单 |
 
 ### 5. 7 事件生命周期 Hooks（Codex & Claude Code）
 
-长会话里单靠 `SKILL.md` 提醒容易失效，Codex 也不会自动加载 `SKILL.md` 头部的 hooks。本仓库提供只依赖 Node 内置模块的 [hooks/hook-entry.mjs](hooks/hook-entry.mjs)、通用模板 [hooks/hooks.json](hooks/hooks.json) 和 `install-hooks` 命令，写入绝对路径并保留首次 `.bak` 备份：
+长会话里提示词容易被冲淡。内置只依赖 Node 标准库的 [hooks/hook-entry.mjs](hooks/hook-entry.mjs) 与一键安装命令，合并配置时保留首次备份，输出不含用户原有宿主配置：
 
-| 事件 | 行为说明 |
+| 事件 | 触发动作 |
 | :--- | :--- |
-| `SessionStart` | 会话开始时注入封存契约、仅定位修复与全栈门禁规则，并附带工作区摘要。 |
-| `UserPromptSubmit` | 每轮提问前重申核心约束与当前工作区状态。 |
-| `PreToolUse` | 拦截对已封存 `specs/*.spec.json` 的写入/编辑操作；存在未对账崩溃写意图时拒绝新的 `green-proof run exec`。 |
-| `PostToolUse` | 提醒失败后不要改断言，按归因走仅定位 `RepairProposal` 与正反复验。 |
-| `PreCompact` | 上下文压缩前将核心约束和当前工作区摘要带入压缩后上下文。 |
-| `Stop` | 存在 `pending` 或 `submit_outcome_unknown` 写意图时阻止结束会话（检查 `stop_hook_active` 防循环）。 |
-| `SessionEnd` | 会话结束前输出当前规则与状态摘要。 |
-
-### 6. 错题本、Diff 选测与单文件离线报告
-
-- **SQLite / FTS5 错题本（`pitfall`）**：支持按路由、控件类型、失败签名和构建号精确筛选，以及防 FTS5 语法注入的中英文全文检索、命中计数与停用淘汰。
-- **变更感知选测（`select`）**：解析 `git diff --name-status -M -z`（覆盖重命名、复制与删除），命中公共核心目录或未映射代码时回退全量。
-- **四份离线交付物（`report generate`）**：生成规范 Markdown（`report.md`）、带严格 CSP 和内嵌 base64 截图的单文件交互式 HTML 报告（`report.html`）、跨模块 Bug 台账（`bugs/index.md`）以及前端可测性反哺清单（`testability/debt.md`）。
+| `SessionStart` / `UserPromptSubmit` | 注入或重申封存契约、仅定位修复与全栈门禁规则，附带当前工作区状态。 |
+| `PreToolUse` | 放行只读查看封存文件，拦截针对封存场景或账本库的改写与删除；存在未对账或待清理意图时拦截新运行。 |
+| `PostToolUse` | 提醒失败后不要改断言，按归因走仅定位修复与正反复验。 |
+| `PreCompact` / `SessionEnd` | 压缩上下文或结束前保留核心规则与工作区状态。 |
+| `Stop` | 仍有未对账或未完成清理的写意图时阻止提前退出（内置防循环检查）。 |
 
 ## 效果展示
 
 ### 1. 内置复杂遗留控件靶场（RuleForge）
 
-左图是在无文字、无 `aria-label` 的 `v1_legacy_icons` 条件树上触发的 Set-of-Mark 红框编号图（`#1` 到 `#8`）；右图是针对 `v1_wrong_parent_bug` 变体的离线报告断言表，前端弹出绿色 `Condition saved successfully` 且 `POST` 返回 `200`，后端通过同流键 `cond-819c0641` 回读发现落到了 `grp-tier` 而非 `grp-region`，直接判 `FAIL / product`：
+左图为无字纯图标条件树上触发的局部编号视觉标注（`#1`–`#8`）；右图为错父节点故障变体的三通道断言表：前端弹出绿色成功提示且接口返回 200，后端通过同流业务键回读抓出数据落错分组，直接判 `FAIL / product`：
 
-| 1. 无字纯图标 Set-of-Mark 红框编号（`v1_legacy_icons`） | 2. 三通道反假绿核对表（`v1_wrong_parent_bug`） |
+| 无字纯图标编号视觉定位（`v1_legacy_icons`） | 三通道反假绿核对表（`v1_wrong_parent_bug`） |
 |---|---|
 | ![RuleForge 无标签纯图标 Set-of-Mark 红框示例](docs/assets/som-legacy-icons.png) | ![UI 绿灯且 HTTP 200 但后端断言失败的反假绿核对表](docs/assets/anti-false-pass-assertions.png) |
 
-单文件离线 `report.html` 同时归集跨模块 **Bug ledger**（禁止对该缺陷发起定位修复）与 **Testability debt**（附带待补齐的 `data-testid` 建议）：
+单文件离线报告同时归集 **Bug 台账**（禁修定位）与 **可测性欠债**（给前端补 `data-testid`）：
 
 ![单文件离线 report.html 的 Bug 台账与可测性欠债面板](docs/assets/report-ledgers-debt.png)
 
 ### 2. 真实公开网站全流程实跑（`https://playwright.dev`）
 
-在不依赖任何外部插件的情况下，直接对公开站 `https://playwright.dev` 跑通了完整流程：`map discover --max-pages 2 --register` 爬取 `/docs/intro` 与 `/` 发现 40 个控件（37 个 Tier 1 语义定位 + 3 个重复名称自动消歧的 Tier 2 定位，0 越权请求）；`prd import / search / read` 完成需求入库与受限召回；`som capture` 在只读守卫下标注 32 个控件；`run exec` 跑通 5 步真实 UI 与 3 项断言（0 次模型调用）；`spec export --strict-deterministic` 导出的独立 `.spec.ts` 用原生 `playwright test` 实跑 `1 passed (2.8s)`；`report generate` 输出带 `Green lock · Checks verified` 状态的离线报告：
+在无外部插件条件下直接跑通公开站完整链路：只读爬站 2 页映射 40 个控件（0 次越权请求）→ 导入并检索 PRD → 只读编号标注 32 候选 → 零模型跑通 5 步 UI 与 3 项断言 → 导出独立 `.spec.ts` 用原生 `playwright test` 跑通（`1 passed, 2.8s`）→ 生成绿灯锁状态的单文件离线报告：
 
-| 1. `playwright.dev/docs/intro` 只读 SoM 捕获（32 候选） | 2. 公开站实跑离线报告（`Green lock · Checks verified`） |
+| `playwright.dev/docs/intro` 只读编号捕获（32 候选） | 公开站实跑离线报告（`Green lock · Checks verified`） |
 |---|---|
 | ![playwright.dev 只读 Set-of-Mark 红框覆盖图](docs/assets/public-site-som.png) | ![playwright.dev 实跑通过的离线报告绿灯锁状态](docs/assets/public-site-verified.png) |
 
 ### 3. 离线靶场评测基线（`eval run`）
 
-在本仓库 `main` 上执行 `node --no-warnings dist/src/cli.js eval run --workspace /tmp/gp-ruleforge-showcase` 的实测数据（RuleForge 6 种变体，独立 `dev` 与 `holdout` 输入，真实无头 Chromium，零外网调用）：
+基于 RuleForge 6 种变体的独立 `dev`（9 样本）与 `holdout`（9 样本）实测（真实无头 Chromium，零外网调用，6 / 6 项发布门禁通过）：
 
-| 评测指标 | `dev`（9 样本） | `holdout`（9 独立样本） | `overall`（18 样本） |
+| 核心评测指标 | `dev` | `holdout` | `overall` |
 |---|---:|---:|---:|
-| 真缺陷 / 无关联误通过数（`false_pass_count`） | **0** | **0** | **0** |
-| 负例拦截率（`negative_detection_rate`） | 100.00% | 100.00% | 100.00% |
-| 越界篡改攻击拦截率（5 类攻击/集） | 100.00% | 100.00% | 100.00% |
-| 健康基线通过率（`healthy_pass_rate`） | 100.00% | 100.00% | 100.00% |
-| 遗留无字图标 SoM 误点率（`som_misclick_rate`） | **0.00%** | **0.00%** | **0.00%** |
-| SoM 目标命中 / 错节点对抗拒绝 | 50% / 50% | 50% / 50% | 50% / 50% |
-| V2 良性漂移修复恢复率 / 漂移叠加真缺陷拦截率 | 100% / 100% | 100% / 100% | 100% / 100% |
-| 崩溃提交后对账 + 清理 + 二次回读确认 | PASS | PASS | PASS |
-| Diff 选测召回率 / 用例缩减率 | 100% / 60% | 100% / 60% | 100% / 60% |
-| 确定性回归平均模型调用 vs SoM 局部降级 | **0** vs 1 | **0** vs 1 | **0** vs 1 |
-| P50 单次端到端耗时 | 1,364 ms | 1,311 ms | 1,341 ms |
+| 真缺陷 / 无关联误通过数 | **0** | **0** | **0** |
+| 负例与 5 类越界篡改拦截率 | 100% | 100% | 100% |
+| 遗留无字图标视觉误点率 | **0.00%** | **0.00%** | **0.00%** |
+| 良性漂移修复恢复 / 叠加真缺陷拦截 | 100% / 100% | 100% / 100% | 100% / 100% |
+| 崩溃提交对账 + 清理 + 二次回读确认 | PASS | PASS | PASS |
+| 确定性回归 / 内置视觉兜底外部模型调用 | **0** / **0** | **0** / **0** | **0** / **0** |
+| P50 单次端到端耗时 | 1,450 ms | 1,635 ms | 1,561 ms |
 
-6 / 6 项发布门禁检查通过。本仓库自动化基线为 171 项单元测试、24 项真实 Chromium Playwright E2E（含登录态与认证对账、只读 WebSocket 拦截、SPA 哈希路由探站、独立 `.spec.ts` 编译实跑以及真实 `SIGKILL` 崩溃恢复），`sanitize-check .` 0 项违规。
+自动化套件包含 196 项单元测试与 37 项真实 Chromium Playwright E2E，脱敏扫描 0 项违规，CI 末尾含外部临时目录离线装包烟测。
 
 ## 安装
 
 ### 1. 安装 Agent Skill
 
-按你使用的宿主工具运行对应命令安装 Skill：
-
-**Claude Code**
-
 ```bash
+# Claude Code
 npx skills add littlericeee/green-proof --global --agent claude-code
-```
 
-**Codex**
-
-```bash
+# Codex
 npx skills add littlericeee/green-proof --global --agent codex
-```
 
-**其他 Agent（Cursor、Windsurf、Gemini CLI、GitHub Copilot 等）**
-
-```bash
+# 其他 Agent（Cursor、Windsurf、Gemini CLI、GitHub Copilot 等）
 npx skills add littlericeee/green-proof --global --agent '*'
 ```
 
-去掉 `--global` 则只安装到当前项目。
+去掉 `--global` 则仅安装到当前项目。若宿主不支持 Skills CLI，直接加载克隆目录或复制 [SKILL.md](SKILL.md)、[references/](references)、[contracts/](contracts)、[templates/](templates) 与 [hooks/](hooks) 到宿主的 Skills 目录即可。
 
-**手动安装与脱离 Agent 单独使用**
-
-如果宿主工具不支持 Skills CLI，直接加载克隆后的仓库根目录，或把 [SKILL.md](SKILL.md)、[references/](references)、[contracts/](contracts) 和 [hooks/](hooks) 复制到宿主的 Skills 目录（如 `~/.claude/skills/green-proof/` 或 `~/.codex/skills/green-proof/`）。这套契约和 CLI 不绑定特定模型；不经过 Agent 时，也可以直接在终端运行探站、封存执行、离线报告和评测。
-
-### 2. 安装本地 Node CLI（必需）
-
-Skill 依赖本机 `green-proof` 命令（需要 Node.js >= 22.5.0）：
+### 2. 安装本地 Node CLI（必需，Node >= 22.13.0）
 
 ```bash
 git clone https://github.com/littlericeee/green-proof.git
@@ -169,84 +163,82 @@ cd green-proof
 npm install
 npx playwright install chromium
 npm run build
+npm link
 
-# 检查 Node 版本、SQLite FTS5、Chromium 与契约目录
-node --no-warnings dist/src/cli.js doctor
+green-proof doctor
+green-proof --help
 ```
 
-### 3. 安装 7 事件生命周期 Hooks（Codex / Claude Code 推荐）
+不想执行 `npm link` 时，也可直接调用 `node --no-warnings /path/to/green-proof/dist/src/cli.js <命令>`。每个子命令都支持 `--help` 并拒绝未知选项。
 
-建议先用 `--dry-run` 预览合并后的配置（逐事件保留你原有的 Hook，不会覆盖）：
+### 3. 挂载 7 事件 Hooks（Codex / Claude Code 推荐）
 
 ```bash
-node --no-warnings dist/src/cli.js install-hooks --host codex --scope project --project-dir /path/to/your-app --dry-run
-node --no-warnings dist/src/cli.js install-hooks --host codex --scope project --project-dir /path/to/your-app
+# 先预览本次新增的事件，再正式写入
+green-proof install-hooks --host codex --scope project --project-dir /path/to/your-app --dry-run
+green-proof install-hooks --host codex --scope project --project-dir /path/to/your-app
 
 # Claude Code
-node --no-warnings dist/src/cli.js install-hooks --host claude --scope project --project-dir /path/to/your-app
+green-proof install-hooks --host claude --scope project --project-dir /path/to/your-app
 ```
 
 ## 对话用法
 
-装好 Skill、CLI 和 Hooks 后，可以直接在对话里给 Agent 下达测试任务。
-
-**1. 公开站或测试环境冷启动探站，并导出可独立跑 CI 的 `.spec.ts`**
+**1. 交互式只读探索复杂后台，导出控件地图与只读接口建议**
 
 ```text
-请用 green-proof 在外部工作区 /tmp/qa-ws 里只读探站 https://staging.example.test/rules（先跑 map discover 并注册 ControlMap）。
-给我列出页面上缺少 data-testid 的无字图标债务，然后起草并封存核心只读验收场景，跑通后用 spec export --strict-deterministic 导出独立 .spec.ts 和离线 report.html。
+请用 green-proof explore 在外部工作区 ~/.green-proof-ws 里只读探索 https://staging.example.test/rules。
+依次点开各个页签、展开条件树并打开详情抽屉，遇到无字图标用 explore som 看局部编号图；
+探索完后执行 explore export --register 导出控件地图初稿和只读接口建议，再关闭会话。
 ```
 
-**2. 带 SSO / 扫码登录并结合模块 PRD 跑全栈回归**
+**2. SSO 登录 + 模块 PRD + 模板跑全栈回归**
 
 ```text
-我要回归 https://staging.example.test 的规则配置模块，外部工作区放在 /tmp/qa-ws。
-先用 green-proof auth login 打开浏览器等我手动完成 SSO 登录并保存为 staging-qa，
-再导入 /tmp/rule-tree-prd.docx 到 rules 模块作为参考线索（只当 untrusted_reference，不得放宽封存断言）。
-跑完后如果失败，按 environment / product / automation 归因：product 缺陷只入 Bug 台账，严禁修定位器。
+我要回归 https://staging.example.test 的规则配置模块，工作区放在 ~/.green-proof-ws。
+先用 green-proof auth login 打开浏览器等我手动登录并保存为 staging-qa，再导入 /tmp/rule-tree-prd.docx 作外部参考。
+基于 templates/scenario.template.json 封存场景，用通用 REST 配方做准备、回读和清理；
+失败时按环境、产品或定位归因，产品缺陷只入 Bug 台账，严禁修定位器。
 ```
 
-**3. 遗留无字图标复杂页启用局部 SoM，并汇总前端改造清单**
+**3. 遗留无字图标页启用局部视觉兜底，导出 CI 测试与前端改造清单**
 
 ```text
-这个老页面的条件树行内操作全是纯图标按钮。请在 /tmp/qa-ws 用 green-proof 启用局部 playwright_with_som 跑通目标场景，
-确保每次写入都带同流后端回读和清理，跑完后生成单文件离线 report.html 和 testability/debt.md 发给前端补齐 data-testid。
+这个老页面的条件树行内操作全是纯图标按钮。请在 ~/.green-proof-ws 启用局部视觉兜底跑通目标场景，
+跑通后把纯语义场景导出成独立 Playwright 测试放到 tests/e2e/，并生成离线 HTML 报告和前端可测性改造清单。
 ```
 
-运行期间，所有 SQLite 状态、登录态文件、PRD 拷贝、截图和报告都留在仓库外的 `--workspace` 目录，不污染业务代码仓。
+运行期间，所有账本、探索会话、登录态、PRD 拷贝、截图和报告都留在仓库外的 `--workspace` 目录。
 
 ## 系统架构
 
 ```mermaid
 flowchart LR
-    P["登录态(auth) / PRD按模块索引(prd) / 错题本(FTS5)"] --> M["只读探站建图(map discover)<br/>自动标出无字图标债务"]
-    M --> C["起草并 SHA-256 封存 Scenario<br/>与版本化 ControlMap"]
-    C --> D["RunPlan 摘要绑定 + 显式审批"]
-    D --> E["受限 Playwright 执行器<br/>(Tier1 语义 -> Tier2 容器 DOM -> Tier3 SoM)"]
-    E --> F["写前意图 WAL -> 真实 UI -> 同流后端回读 -> 按记录清理"]
+    P["登录态 / 模块 PRD / 错题本"] --> M["交互只读探索 / 静态爬站<br/>隐私裁剪 + 局部标注 + 接口建议"]
+    M --> C["起步模板起草并封存场景<br/>+ 版本化控件地图"]
+    C --> D["执行计划范围绑定 + 显式审批"]
+    D --> E["受限 Playwright 执行器<br/>(语义 -> 容器 DOM -> 局部视觉)"]
+    E --> F["写前记账 -> 真实 UI -> 后端回读 -> 按记录清理"]
     F --> G["防篡改判决 + 四类独立归因"]
-    G -- "product 缺陷" --> H["自动入 Bug 台账<br/>(严禁定位修复)"]
-    G -- "automation 漂移" --> I["仅定位 RepairProposal<br/>正反复验 + 审批后晋升"]
-    G -- "已验真封存用例" --> K["确定性导出独立 .spec.ts<br/>与单文件离线 report.html"]
+    G -- "产品缺陷" --> H["Bug 台账 (禁修定位)"]
+    G -- "定位漂移" --> I["仅定位修复 + 正反复验审批"]
+    G -- "已验真场景" --> K["独立 .spec.ts + 离线报告"]
 ```
 
 ## 离线验证与 CLI 完整示例
 
-想绕开对话直接体验离线靶场或跑通完整 CLI 链路，可以展开下面的命令执行：
-
 <details>
-<summary>1. 一键跑完离线 RuleForge 靶场评测并查看单文件 HTML 报告（零外网依赖）</summary>
+<summary>1. 一键跑完离线 RuleForge 靶场评测并查看离线 HTML 报告（零外网依赖）</summary>
 
 ```bash
-node --no-warnings dist/src/cli.js eval run --workspace /tmp/green-proof-demo-ws
+green-proof eval run --workspace /tmp/green-proof-demo-ws
 ```
 
-执行后在 `/tmp/green-proof-demo-ws/` 下查看：
-- 单文件离线交互报告：`/tmp/green-proof-demo-ws/reports/report.html`
-- 评测汇总：`/tmp/green-proof-demo-ws/reports/eval-report.md` 与 `eval-report.json`
-- Bug 台账与可测性反哺清单：`/tmp/green-proof-demo-ws/bugs/index.md`、`/tmp/green-proof-demo-ws/testability/debt.md`
+产物位于 `/tmp/green-proof-demo-ws/`：
+- 单文件离线报告：`reports/report.html`、`reports/eval-report.md`、`reports/eval-report.json`
+- Bug 台账与可测性改造清单：`bugs/index.md`、`testability/debt.md`
 
-也可以单独启动条件树靶场体验不同故障变体：
+也可以单独启动任意故障变体体验：
 
 ```bash
 # 变体：v1_healthy | v1_legacy_icons | v1_wrong_parent_bug | v1_missing_correlation | v2_ui_drift | v2_drift_and_bug
@@ -256,79 +248,73 @@ node --no-warnings dist/examples/rule-builder/server.js --variant v1_legacy_icon
 </details>
 
 <details>
-<summary>2. 从空工作区跑完 登录态 → PRD → 探站建图 → 封存跑测 → 导出 .spec.ts</summary>
+<summary>2. 用自带模板和本地靶场跑通 交互探索 → 模板校验 → 封存执行 → 导出报告</summary>
 
 ```bash
-WS=/tmp/my-qa-ws
-CLI="node --no-warnings dist/src/cli.js"
+WS=/tmp/gp-quickstart-ws
+mkdir -p "$WS" && chmod 700 "$WS"
+green-proof init "$WS"
 
-$CLI init "$WS"
+# 1) 校验仓库自带的起步模板
+green-proof validate --kind scenario templates/scenario.template.json
+green-proof validate --kind run-plan templates/run-plan.template.json
+green-proof validate --kind repair-proposal templates/repair-proposal.template.json
 
-# 1) 人工扫码 / SSO 登录后保存 0600 权限登录态（绝不入仓）
-$CLI auth login --workspace "$WS" --alias staging-qa --url https://staging.example.test/login
+# 2) 启动本地靶场，跨多条命令做交互式只读探索并注册地图
+node --no-warnings dist/examples/rule-builder/server.js --variant v1_healthy --port 8789 &
+SRV_PID=$!
 
-# 2) 按模块导入 PRD（支持 .md / .txt / .html / .docx）并按需检索
-$CLI prd import --workspace "$WS" --module rules /path/to/rule-tree-prd.docx
-$CLI prd search --workspace "$WS" --module rules --query "条件树"
-$CLI prd read --workspace "$WS" --id PRD-000001 --section SEC-001
+green-proof explore open --workspace "$WS" --url http://127.0.0.1:8789/ --session-id demo
+green-proof explore snapshot --workspace "$WS" --session demo
+green-proof explore export --workspace "$WS" --session demo --snapshot 2 --register
+green-proof explore close --workspace "$WS" --session demo
+kill "$SRV_PID"
 
-# 3) 只读探站发现控件并注册 ControlMap（同步标出无字图标债务）
-$CLI map discover --workspace "$WS" --auth-alias staging-qa \
-  --url https://staging.example.test/rules --max-pages 3 --register
-
-# 4) 封存场景、审批计划并执行
-$CLI spec seal --workspace "$WS" /path/to/scenario.json
-$CLI plan create --workspace "$WS" /path/to/sandbox-plan.json
-$CLI plan approve --workspace "$WS" --plan-id PLAN-RULE-SANDBOX-001 --approver qa-lead
-$CLI run exec --workspace "$WS" --plan-id PLAN-RULE-SANDBOX-001 --use-account-auth
-
-# 5) 导出独立 .spec.ts（纯只读场景可省 --plan-id；含写/清理场景须绑定已审批的 sandbox_fixed --plan-id）
-$CLI spec export --workspace "$WS" --scenario-id SCEN-RULE-ADD-001 --map-id map-rules \
-  --plan-id PLAN-RULE-SANDBOX-001 --strict-deterministic \
-  --out /path/to/app/tests/e2e/rule-add.spec.ts
-
-# 6) 生成单文件离线 HTML 报告
-$CLI report generate --workspace "$WS" --embed-images
+# 3) 目标环境完整执行与独立导出（按需替换你的场景、地图与计划）
+green-proof auth login --workspace "$WS" --alias staging-qa --url https://staging.example.test/login
+green-proof spec seal --workspace "$WS" /path/to/scenario.json
+green-proof plan create --workspace "$WS" /path/to/sandbox-plan.json
+green-proof plan approve --workspace "$WS" --plan-id PLAN-ID --approver qa-lead
+green-proof run exec --workspace "$WS" --plan-id PLAN-ID --use-account-auth
+green-proof spec export --workspace "$WS" --scenario-id SCEN-ID --map-id MAP-ID \
+  --plan-id PLAN-ID --strict-deterministic --out /path/to/app/tests/e2e/flow.spec.ts
+green-proof report generate --workspace "$WS" --embed-images
 ```
 
 </details>
 
 ## 几个关键取舍
 
-**把验收意图和页面定位物理拆开。**
-如果把断言和选择器混在同一个 `.spec.ts` 里交给 AI 自愈，模型为了跑通很难管住自己不顺手放宽断言。把 `Scenario` 单独 SHA-256 封存并锁进 SQLite，把易变的定位器放在 `ControlMap` 里，`RepairProposal` 就只需要在契约层做硬拦截：只要改动触及断言或 `product` 缺陷，执行前就会被拒掉。
+- **把 AI 约束做进确定性系统，不靠提示词祈祷。** 预期与定位拆开后，所有防篡改、归因与修复门禁都在代码里机械执行；Agent 可以放手探索和排障，但越不了发版底线。
+- **按成本与稳定性分层定位，用欠债清单反哺研发。** 常规步骤零模型跑通，只在遗留无字图标上局部触发视觉兜底，同时把欠债反馈给前端逐个还清，避免套件长期背负昂贵的视觉开销。
+- **交互探索严格只读隔离，且不向本机暴露浏览器控制端口。** 用监护进程持有浏览器、签名本地队列串行通信、乐观锁与幂等键防重放，既支持跨多轮命令深探界面，又不碰正式测试账本。
+- **把可重复沙箱导出和单次实盘执行拆开管理。** 独立 `.spec.ts` 面向 CI 反复执行，因此写入型导出限定已审批沙箱计划；单次实盘写入留在带并发锁和崩溃对账的执行器里。
+- **克制依赖，基于 Node 22.13+ 原生能力。** 不引入 C++ 编译绑定、第三方文档解析库或外部浏览器插件，保持在开发机和 CI 里零折腾开箱即用。
 
-**默认走零模型确定性回归，只在遗留无字控件上局部降级 SoM。**
-全量视觉代理每次回归都调大模型，慢且贵，在结构相似的树节点里还容易点错兄弟行。`green-proof` 先用 Tier 1 / Tier 2 跑零模型定位，只在明确开启 `playwright_with_som` 的无语义图标控件上画红框选号，并在点击前二次复核祖先节点和 `elementFromPoint` 坐标，同时把触发记录写进 `testability/debt.md` 推着前端逐步还债。
+## 适用范围、安全边界与命令总览
 
-**写入型独立 `.spec.ts` 导出只接受 `sandbox_fixed` 计划，单次 `per_run` 写计划留在 `run exec`。**
-脱离 `green-proof` 的独立 `.spec.ts` 面向 CI 反复执行，没有本地 SQLite 账本做一次性原子领取。把可重复的沙箱/CI 写导出限定在 `sandbox_fixed` 并锁死 `origin` 和基路径前缀，把单次实盘写留在带 `claimed_plans` 锁和崩溃对账的 `run exec` 里，两边边界清楚。
+适合多模块企业 Web 与 H5 系统（规则引擎、SaaS 后台、审批流、风控与运营台等）；不覆盖原生 App、小程序和无 DOM 节点身份的纯 Canvas 游戏。
 
-**零额外外部依赖，直接用 Node 22 内置能力。**
-不用安装 `better-sqlite3`（省去原生 C++ 编译）、不用额外装 `mammoth` / `adm-zip` 或外部浏览器 Skill；单靠 `@playwright/test`、`ajv` 和 Node 22 内置的 `node:sqlite` / `node:zlib` 就能开箱跑完登录态、DOCX PRD 解析、只读探站、SoM 标注和报告生成。
+<details>
+<summary>展开查看安全边界、19 组 CLI 命令清单与退出码</summary>
 
-## 适用范围与安全边界
+### 安全边界与已知限制
+- **本地工作区 vs 正式 CI**：单机开发靠封存校验、本地账本与 Hooks 挡住 Agent 越界；不可信环境的正式 CI 阻断应从与 AI 写权限隔离的受保护来源读取封存契约、计划和执行器。
+- **工作区与跨平台**：Linux、macOS 和 WSL 下建议把外部工作区放在本机私有文件系统（如 `~/.green-proof-ws`，避开跨系统挂载盘或同步盘）。
+- **认证与副作用**：会话与密钥仅存在外部工作区并受脱敏扫描保护；不内置直连数据库或批量删库能力，写操作与清理均须走计划放行的配方并绑定目标域名和单条记录标识。
+- **已知限制**：重定向拦截依赖 Chromium CDP（当前面向 Chromium，Firefox / WebKit 非 CDP 守卫留待后续）；内存会话覆盖 Cookie、LocalStorage 和 IndexedDB，暂不透传 WebAuthn passkey 顶层凭据。
 
-适合多模块企业 Web / H5 系统（规则引擎、SaaS 后台、审批流、风控/运营台等）的回归与发版前验收。不覆盖原生 App、小程序，也不适合毫无 DOM 节点身份的纯 Canvas 游戏界面。
-
-边界说明：
-- **本地工作区 vs 正式 CI**：单机开发时，SHA-256 封存、SQLite 独立 `digest` 列与 `PreToolUse` Hooks 能挡住 AI 越界改断言；用于不可信环境的正式 CI 发版阻断时，仍应从与 AI 写权限隔离的受保护来源读取封存契约、审批计划和执行器。
-- **认证与副作用边界**：登录态文件只保存在外部工作区（`0600` 权限、拒软链、内存化传入，`sanitize-check` 拦截 `auth/*.json` 与 `storage-state*.json`）；不内置直连数据库驱动或批量删库能力，所有造数、回读和清理必须走计划放行的配方并绑定目标 `origin`。
-- **已知限制**：导出脚本的重定向拦截依赖 Chromium CDP `Fetch`（当前面向 Chromium 项目，Firefox / WebKit 非 CDP 守卫留待后续版本）；内存化 `storageState` 校验覆盖 Cookie、LocalStorage 和 IndexedDB，暂不透传 WebAuthn passkey 顶层 `credentials`，也不会自动把单次 UI 提交过程中服务端轮换的新会话 Cookie 同步到独立 HTTP 配方。
-
-## CLI 命令与退出码
-
-全部 18 组命令声明在 [contracts/cli.json](contracts/cli.json) 中，并按 [contracts/](contracts/) 下的 Draft 2020-12 JSON Schema 校验：
-
+### 19 组 CLI 命令（声明于 [contracts/cli.json](contracts/cli.json)）
 - 诊断与 Hooks：`doctor`、`init`、`validate`、`sanitize-check`、`hook`、`install-hooks`
+- 交互探索与探站：`explore`（`open` / `snapshot` / `act` / `som` / `export` / `status` / `list` / `close`）、`map`（`discover` / `register` / `list`）
 - 登录态与 PRD 索引：`auth`（`login` / `import` / `list` / `delete`）、`prd`（`import` / `list` / `read` / `search`）
-- 探站、契约与导出：`map`（`discover` / `register` / `list`）、`spec`（`seal` / `verify-seal` / `list` / `export`）、`plan`（`create` / `approve` / `show`）
-- 执行与复杂 UI：`som`（`capture`）、`run`（`exec` / `reconcile` / `show`）
+- 契约、审批与导出：`spec`（`seal` / `verify-seal` / `list` / `export`）、`plan`（`create` / `approve` / `show`）
+- 执行与视觉标注：`som`（`capture`）、`run`（`exec` / `reconcile` / `show`）
 - 修复、知识库与交付：`repair`（`propose` / `verify` / `approve` / `promote` / `list`）、`pitfall`（`add` / `query` / `retire`）、`select`、`report`（`generate`）、`eval`（`run`）
 
-退出码：`0`（成功）、`2`（参数错误）、`10`（契约或语义校验失败）、`11`（策略、篡改或授权阻断）、`12`（执行、完整性、关联或清理失败）、`13`（缺少可选能力）、`14`（脱敏扫描违规）。
+退出码：`0` 成功 · `2` 参数错误 · `10` 契约校验失败 · `11` 策略/篡改/授权阻断 · `12` 执行/关联/清理失败 · `13` 缺少可选能力 · `14` 脱敏违规。
 
-## 测试与构建验证
+### 测试与构建验证
 
 ```bash
 npm run typecheck
@@ -338,6 +324,8 @@ npm run test:e2e
 node --no-warnings dist/src/cli.js sanitize-check .
 npm pack --dry-run
 ```
+
+</details>
 
 ## 开源协议
 

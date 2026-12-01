@@ -1,0 +1,358 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://green-proof.local/schemas/explore-protocol.schema.json",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "protocol_version": {
+      "const": 1
+    },
+    "session_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,64}$"
+    },
+    "generation": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,64}$"
+    },
+    "request_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,64}$"
+    },
+    "expected_revision": {
+      "anyOf": [
+        {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2147483647
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "op": {
+      "enum": [
+        "open",
+        "snapshot",
+        "act",
+        "som",
+        "export",
+        "close"
+      ]
+    },
+    "direction": {
+      "enum": [
+        "command",
+        "response"
+      ]
+    },
+    "payload": {
+      "type": "object"
+    }
+  },
+  "required": [
+    "protocol_version",
+    "session_id",
+    "generation",
+    "request_id",
+    "expected_revision",
+    "op",
+    "direction",
+    "payload"
+  ],
+  "$defs": {
+    "open": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {},
+      "required": []
+    },
+    "snapshot": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "scope": {
+          "type": "string",
+          "pattern": "^e[1-9][0-9]{0,7}$"
+        },
+        "depth": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 8
+        },
+        "max_controls": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 160
+        },
+        "max_chars": {
+          "type": "integer",
+          "minimum": 256,
+          "maximum": 16384
+        },
+        "cursor": {
+          "type": "string",
+          "pattern": "^[0-9]+\\.[0-9]+$"
+        }
+      },
+      "required": []
+    },
+    "act": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "action": {
+          "enum": [
+            "select_tab",
+            "expand",
+            "open_panel",
+            "dismiss_panel",
+            "scroll",
+            "click",
+            "filter"
+          ]
+        },
+        "ref": {
+          "type": "string",
+          "pattern": "^e[1-9][0-9]{0,7}$"
+        },
+        "mark_id": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 60
+        },
+        "value": {
+          "type": "string",
+          "maxLength": 256
+        },
+        "wait_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 3000
+        }
+      },
+      "required": [
+        "action"
+      ]
+    },
+    "som": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "scope": {
+          "type": "string",
+          "pattern": "^e[1-9][0-9]{0,7}$"
+        }
+      },
+      "required": []
+    },
+    "export": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "map_id": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_-]{2,48}$"
+        },
+        "version": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2147483647
+        },
+        "build_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[^\\u0000-\\u001f\\u007f]+$"
+        },
+        "register": {
+          "type": "boolean"
+        }
+      },
+      "required": []
+    },
+    "close": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {},
+      "required": []
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "direction": {
+            "const": "command"
+          },
+          "op": {
+            "const": "open"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/open"
+          },
+          "expected_revision": {
+            "type": "null"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "direction": {
+            "const": "command"
+          },
+          "op": {
+            "const": "snapshot"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/snapshot"
+          },
+          "expected_revision": {
+            "type": "null"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "direction": {
+            "const": "command"
+          },
+          "op": {
+            "const": "act"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/act"
+          },
+          "expected_revision": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 2147483647
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "direction": {
+            "const": "command"
+          },
+          "op": {
+            "const": "som"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/som"
+          },
+          "expected_revision": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 2147483647
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "direction": {
+            "const": "command"
+          },
+          "op": {
+            "const": "export"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/export"
+          },
+          "expected_revision": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 2147483647
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "direction": {
+            "const": "command"
+          },
+          "op": {
+            "const": "close"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/close"
+          },
+          "expected_revision": {
+            "type": "null"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "direction": {
+            "const": "response"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "code": {
+                "enum": [
+                  0,
+                  2,
+                  10,
+                  11,
+                  12,
+                  13
+                ]
+              },
+              "data": {
+                "type": "object"
+              }
+            },
+            "required": [
+              "code",
+              "data"
+            ]
+          }
+        }
+      }
+    }
+  ]
+}

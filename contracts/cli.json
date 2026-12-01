@@ -11,6 +11,18 @@
     "14": "sanitization_violation"
   },
   "commands": {
+    "explore": {
+      "options": {
+        "open":["workspace","url","session-id","auth-alias","storage-state","read-policy","strict-same-origin","strict-redaction","idle-ttl-ms","headed"],
+        "snapshot":["workspace","session","scope","depth","max-controls","max-chars","cursor"],
+        "act":["workspace","session","snapshot","action","request-id","ref","mark-id","value","wait-ms"],
+        "som":["workspace","session","snapshot","scope"],
+        "export":["workspace","session","snapshot","map-id","version","build-id","register"],
+        "status":["workspace","session"], "list":["workspace"], "close":["workspace","session"]
+      },
+      "subcommands":["open","snapshot","act","som","export","status","list","close"],
+      "summary":"Interactively explore a live page under read-only guards. Export draft control maps and untrusted GET suggestions."
+    },
     "doctor": {
       "options": [],
       "summary": "Check Node >=22.13, node:sqlite FTS5, Playwright Chromium availability, and contracts integrity."
@@ -44,9 +56,9 @@
       "summary": "Capture a Set-of-Mark overlay and manifest, inside the required external --workspace, optionally using --auth-alias or --storage-state."
     },
     "run": {
-      "options": {"exec":["workspace","plan-id","run-id","proposal-id","use-account-auth","auth-alias","storage-state","headed","simulate-crash-after-submit"],"reconcile":["workspace","run-id","probe-recipe","cleanup-recipe","use-account-auth","auth-alias","storage-state"],"show":["workspace","run-id"]},
+      "options": {"exec":["workspace","plan-id","run-id","proposal-id","use-account-auth","auth-alias","storage-state","headed","simulate-crash-after-submit"],"reconcile":["workspace","run-id","probe-recipe","cleanup-recipe","use-account-auth","auth-alias","storage-state","rebind-legacy-auth"],"show":["workspace","run-id"]},
       "subcommands": ["exec", "reconcile", "show"],
-      "summary": "Execute an approved RunPlan with optional --proposal-id. Both exec and reconcile accept --use-account-auth, a matching --auth-alias, or --storage-state for sandbox_fixed and readonly_session plans. Authenticated runs require credentials for reconciliation, including the original alias for account-authenticated runs."
+      "summary": "Execute an approved RunPlan or reconcile its write intents with the original target-origin session identity. Alias runs also require the original alias. For legacy external sessions missing a fingerprint, --rebind-legacy-auth explicitly binds the supplied --storage-state once."
     },
     "auth": {
       "options": {"login":["workspace","alias","url","wait-url","headless","timeout-ms"],"list":["workspace"],"import":["workspace","alias"],"delete":["workspace","alias"]},

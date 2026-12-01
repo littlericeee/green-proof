@@ -1,6 +1,6 @@
 {
   "name": "green-proof",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Tamper-proof, evidence-correlated E2E QA governance harness, Set-of-Mark complex-UI fallback, and SQLite/FTS5 pitfall ledger for complex Web applications.",
   "license": "MIT",
   "type": "module",

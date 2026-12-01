@@ -613,6 +613,11 @@ export async function startRuleBuilderServer(options: {
         const body = await readJsonBody(req);
         const runMarker = String(body.runMarker ?? `GP-${randomUUID().slice(0, 8)}`);
         const ruleId = String(body.ruleId ?? `rule-${randomUUID().slice(0, 8)}`);
+        const existing = store.get(ruleId);
+        if (existing && existing.runMarker !== runMarker) {
+          sendJson(res, 409, { error: "Rule belongs to another run" });
+          return;
+        }
         const record = createDefaultRule(ruleId, runMarker);
         store.set(ruleId, record);
         sendJson(res, 201, record);

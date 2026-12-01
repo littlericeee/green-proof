@@ -9,6 +9,8 @@ import {
 } from "../../examples/rule-builder/fixtures.js";
 import { startRuleBuilderServer } from "../../examples/rule-builder/server.js";
 import { runOfflineBenchmark } from "../../src/eval/benchmark-runner.js";
+import { computeRunPlanDigest, sealScenario } from "../../src/contracts/validator.js";
+import { runCli } from "../../src/cli.js";
 import { canPromoteRepairProposal, validateAndApplyLocatorRepair } from "../../src/policy/verifier.js";
 import { executeApprovedPlan, reconcileRunWriteIntents } from "../../src/runner/executor.js";
 import { WorkspaceLedger } from "../../src/storage/ledger.js";
@@ -19,6 +21,41 @@ function makeTempWorkspace(prefix: string): string {
 }
 
 test.describe("Green Proof · RuleForge Condition Tree E2E Proof", () => {
+  test("distinct per-run markers cannot concurrently seed the same explicit rule", async ({ browser }) => {
+    const ws = makeTempWorkspace("shared-rule"), srv = await startRuleBuilderServer({ variant: "v1_healthy", asyncDelayMs: 35 });
+    const ledger = new WorkspaceLedger(ws);
+    try {
+      const draft = createAddConditionScenario();
+      delete draft.sealed;
+      draft.preconditions[0]!.params.ruleId = "shared-fixture";
+      const scenario = sealScenario(draft), map = createRuleBuilderControlMap({ buildId: srv.buildId });
+      ledger.saveControlMap(map); ledger.saveSealedScenario(scenario);
+      const plan = (name: string) => {
+        const p = createSandboxRunPlan({ scenario, map, baseUrl: srv.url, buildId: srv.buildId, evidenceDir: "runs",
+          planId: "PLAN-" + name.toUpperCase(), runMarker: "marker-" + name });
+        p.authorization.scope_mode = "per_run"; p.plan_sha256 = computeRunPlanDigest(p); ledger.saveRunPlan(p);
+        return p;
+      };
+      const first = plan("first"), second = plan("second");
+      let release!: () => void;
+      const hold = new Promise<void>(resolve => { release = resolve; });
+      const owner = executeApprovedPlan({ ledger, plan: first, scenario, controlMap: map, runId: "first", browser,
+        customRecipes: { "rule_builder.seed_draft_rule": async () => {
+          const response = await fetch(srv.url + "/api/fixtures/seed", { method: "POST",
+            body: JSON.stringify({ ruleId: "shared-fixture", runMarker: first.run_marker }) });
+          const data = await response.json(); await hold; return { ok: response.ok, data };
+        } } });
+      try {
+        await expect.poll(() => srv.getRule("shared-fixture")?.runMarker).toBe(first.run_marker);
+        expect(await runCli(["run", "exec", "--workspace", ws, "--plan-id", second.plan_id, "--run-id", "second"], () => {})).toBe(11);
+        expect(ledger.getRunRecord("second")).toBeUndefined();
+        const conflict = await fetch(srv.url + "/api/fixtures/seed", { method: "POST",
+          body: JSON.stringify({ ruleId: "shared-fixture", runMarker: second.run_marker }) });
+        expect(conflict.status).toBe(409);
+        expect(srv.getRule("shared-fixture")?.runMarker).toBe(first.run_marker);
+      } finally { release(); expect((await owner).overall_verdict).toBe("PASS"); }
+    } finally { ledger.close(); await srv.close(); }
+  });
   test("condition leaves preserve literal text and expose the correct collapsed and expanded state", async ({ page }) => {
     const srv = await startRuleBuilderServer({ variant: "v1_healthy", asyncDelayMs: 5 });
     try {

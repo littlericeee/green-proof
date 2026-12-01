@@ -170,6 +170,38 @@ test("generic REST seed, UI edit, keyed readback and deletion agree in runner, e
   } finally { ledger.close(); await site.close(); }
 });
 
+test("one submit with two POST responses cleans both distinct records in the runner and exported spec", async () => {
+  test.setTimeout(120_000);
+  let count = 0;
+  const records = new Set<string>(), deleted: string[] = [];
+  const site = await serve(async (req, res) => {
+    if (req.method === "POST" && req.url === "/items") {
+      const id = "item-" + ++count;
+      records.add(id);
+      if (count % 2 === 0) await new Promise(done => setTimeout(done, 450));
+      res.writeHead(201, { "content-type": "application/json" }).end(JSON.stringify({ id }));
+    } else if (req.method === "DELETE") {
+      const id = req.url!.slice("/items/".length);
+      if (records.delete(id)) { deleted.push(id); res.writeHead(204).end(); } else res.writeHead(404).end();
+    } else res.writeHead(200, { "content-type": "text/html" }).end(
+      '<button data-testid="status" onclick="for(let i=0;i<2;i++) fetch(\'/items\',{method:\'POST\'})">Submit</button>');
+  });
+  const ledger = new WorkspaceLedger(workspace());
+  try {
+    const scenario = sealScenario({ contract_version: "1.0.0", scenario_id: "DOUBLE_SUBMIT", version: 1, route: "/",
+      title: "Create two items", business_intent: "Submit and clean both items", coverage_mode: "ui", preconditions: [],
+      sut_steps: [{ step_id: "S01", action: "navigate", url_path: "/", must_use_ui: true },
+        { step_id: "S02", action: "click_control", control_id: "status", must_use_ui: true, is_write_action: true, watch_id: "created" }],
+      network_watches: [{ watch_id: "created", method: "POST", url_pattern: "^/items$", extract_vars: { item_id: "id" } }],
+      assertions: [{ assertion_id: "A01", channel: "network", watch_id: "created", comparator: "status_ok", expected: true, mandatory: true }],
+      cleanup: { required: true, same_flow_var: "item_id", recipe_id: "http.cleanup_delete", params: { path: "/items/${item_id}" } } });
+    const { record } = await executeBoth(ledger, scenario, site.url, ["POST ^/items$", "DELETE ^/items/"]);
+    expect(record.write_intents.map(i => [i.record_key, i.cleanup_status])).toEqual([["item-1", "cleaned"], ["item-2", "cleaned"]]);
+    expect(deleted.sort()).toEqual(["item-1", "item-2", "item-3", "item-4"]);
+    expect(records.size).toBe(0);
+  } finally { ledger.close(); await site.close(); }
+});
+
 test("som capture completes while a long-poll response remains open", async () => {
   test.setTimeout(15_000);
   let connected = false;

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -129,6 +129,82 @@ for (const mode of ["external_storage_state", "account_alias"] as const) {
     assert.equal((await reconcileRunWriteIntents({ ...args, ...auth })).reconciled[0]?.status, "reconciled_absent");
   });
 }
+
+test("a migrated external snapshot only binds an explicit target-origin state file once", async t => {
+  const f = setup(t);
+  f.plan.authorization.scope_mode = "sandbox_fixed";
+  f.save();
+  f.ledger.saveSealedScenario(f.scenario);
+  const state = { cookies: [{ name: "member", value: "one", path: "/", domain: "example.test" }], origins: [] };
+  const file = join(f.ws, "synthetic.json");
+  writeFileSync(file, JSON.stringify(state));
+  const run = await executeApprovedPlan({ ...f, controlMap: controlMap(), runId: "legacy", storageStatePath: file,
+    customRecipes: { "rule_builder.seed_draft_rule": async () => ({ ok: false }) } });
+  const db = new DatabaseSync(join(f.ws, "state.sqlite"));
+  t.after(() => db.close());
+  db.prepare("UPDATE plan_snapshots SET auth_fingerprint=NULL WHERE run_id=?").run(run.run_id);
+  const args = { ledger: f.ledger, runId: run.run_id, storageStatePath: file, probeRecipeId: "rule_builder.probe_by_marker",
+    customRecipes: { "rule_builder.probe_by_marker": Object.assign(async () => ({ ok: true, data: { exists: false } }), { supportsMarkerLookup: true }) } };
+  await assert.rejects(reconcileRunWriteIntents(args), PolicyError);
+  writeFileSync(file, JSON.stringify({ cookies: [], origins: [] }));
+  await assert.rejects(reconcileRunWriteIntents({ ...args, rebindLegacyAuth: true }), PolicyError);
+  assert.equal(f.ledger.getRunSnapshot(run)?.fingerprint, null);
+  writeFileSync(file, JSON.stringify(state));
+  assert.ok((await reconcileRunWriteIntents({ ...args, rebindLegacyAuth: true })).cleanup_ok);
+  const bound = f.ledger.getRunSnapshot(run)?.fingerprint;
+  assert.match(String(bound), /^[a-f0-9]{64}$/);
+  state.cookies[0]!.value = "two"; writeFileSync(file, JSON.stringify(state));
+  for (const rebindLegacyAuth of [false, true]) await assert.rejects(reconcileRunWriteIntents({ ...args, rebindLegacyAuth }), PolicyError);
+  assert.equal(f.ledger.getRunSnapshot(run)?.fingerprint, bound);
+});
+
+test("invalid HTTP seed parameters fail before any network call or pending write intent", async t => {
+  const f = setup(t);
+  const draft = scenarioDraft();
+  draft.preconditions = [{ recipe_id: "http.seed_json_post", params: { path: "/items", body: [] } }];
+  const scenario = sealScenario(draft);
+  f.ledger.saveSealedScenario(scenario);
+  const plan = runPlan(scenario);
+  plan.authorization = f.plan.authorization; plan.allowed_recipes = ["http.seed_json_post"]; plan.allowed_writes = ["POST ^/items$"];
+  f.save(plan);
+  const fetch = t.mock.method(globalThis, "fetch", () => { throw new Error("unexpected request"); });
+  const run = await executeApprovedPlan({ ledger: f.ledger, runId: "bad-seed", scenario, plan, controlMap: controlMap() });
+  assert.equal(run.overall_verdict, "BLOCKED");
+  assert.match(run.stop_reason!, /JSON object body/);
+  assert.equal(fetch.mock.callCount(), 0);
+  assert.deepEqual(f.ledger.getWriteIntents(run.run_id), []);
+  assert.deepEqual(f.ledger.listUnreconciledWriteIntents(), []);
+});
+
+test("HTTP reconciliation uses resource status and identity, and retains asynchronous cleanup for retry", async t => {
+  const f = setup(t), draft = scenarioDraft();
+  const probe = "http.readonly_json_probe", cleanup = "http.cleanup_delete", path = "/items/${rule_id}";
+  Object.assign(draft.assertions[1]!, { probe_recipe: probe, probe_params: { path, identity_field: "id" } });
+  draft.cleanup = { required: true, recipe_id: cleanup, same_flow_var: "rule_id", params: { path } };
+  const scenario = sealScenario(draft), plan = runPlan(scenario);
+  f.ledger.saveSealedScenario(scenario);
+  plan.authorization = f.plan.authorization; plan.allowed_recipes = [probe, cleanup]; plan.allowed_writes = ["DELETE ^/items/"];
+  f.save(plan);
+  const run = { ...runRecord(scenario), plan_sha256: plan.plan_sha256!, phase: "executing" as const,
+    overall_verdict: "INCOMPLETE" as const, release_gate_eligible: false };
+  f.ledger.beginRun(run, plan);
+  for (const key of ["gone", "item-1"]) f.ledger.recordWriteIntent(run.run_id, { ...writeIntent(), intent_id: key, record_key: key, run_marker: run.run_marker });
+  f.ledger.releaseRun(run.run_id);
+  const calls: string[] = [];
+  let status = 202;
+  t.mock.method(globalThis, "fetch", async (url: URL, init: RequestInit) => {
+    calls.push(init.method + " " + url.pathname);
+    if (url.pathname.endsWith("/gone")) return new Response(null, { status: 404 });
+    return init.method === "DELETE" ? new Response(null, { status }) : Response.json({ id: "item-1", exists: false });
+  });
+  const args = { ledger: f.ledger, runId: run.run_id, probeRecipeId: probe, cleanupRecipeId: cleanup };
+  const pending = await reconcileRunWriteIntents(args);
+  assert.equal(pending.cleanup_ok, false);
+  assert.deepEqual(pending.reconciled.map(i => i.status), ["reconciled_absent", "reconciled_exists_pending_cleanup"]);
+  status = 204;
+  assert.ok((await reconcileRunWriteIntents(args)).cleanup_ok);
+  assert.deepEqual(calls, ["GET /items/gone", "GET /items/item-1", "DELETE /items/item-1", "DELETE /items/item-1"]);
+});
 
 test("unsealed, absent, changed, expired and read-only executions have zero setup and evidence side effects", async t => {
   const f = setup(t);

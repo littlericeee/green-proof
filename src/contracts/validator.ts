@@ -2,8 +2,8 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { Ajv2020, type ValidateFunction } from "ajv/dist/2020.js";
-import addFormats from "ajv-formats";
+import { createRequire } from "node:module";
+import type { ValidateFunction } from "ajv/dist/2020.js";
 import { ContractError, unresolvedIntentStatuses } from "../types.js";
 import type {
   ControlMapContract,
@@ -17,7 +17,8 @@ import type {
 } from "../types.js";
 
 const contractKinds = [
-  "scenario", "control-map", "run-plan", "run-record", "repair-proposal", "pitfall"
+  "scenario", "control-map", "run-plan", "run-record", "repair-proposal", "pitfall",
+  "explore-protocol", "explore-read-policy", "explore-export"
 ] as const;
 export type ContractKind = (typeof contractKinds)[number];
 
@@ -75,6 +76,9 @@ export function sealScenario(scenario: ScenarioContract, sealedAt = new Date().t
 }
 
 function loadSchemas(): Map<ContractKind, ValidateFunction> {
+  const require = createRequire(import.meta.url);
+  const { Ajv2020 } = require("ajv/dist/2020.js") as typeof import("ajv/dist/2020.js");
+  const addFormats = require("ajv-formats") as typeof import("ajv-formats");
   const directory = resolveContractsDir();
   const readSchema = (kind: string) => JSON.parse(readFileSync(join(directory, `${kind}.schema.json`), "utf8"));
   const ajv = new Ajv2020({ allErrors: true, ownProperties: true });

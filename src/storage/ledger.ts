@@ -1,26 +1,15 @@
 import { randomUUID } from "node:crypto";
 import { hostname } from "node:os";
-import {
-  closeSync,
-  existsSync,
-  fchmodSync,
-  fsyncSync,
-  lstatSync,
-  mkdirSync,
-  openSync,
-  realpathSync,
-  renameSync,
-  unlinkSync,
-  writeFileSync
-} from "node:fs";
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { existsSync, mkdirSync, realpathSync } from "node:fs";
+import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
+import { assertPathSegment, atomicWriteText, jsonArtifact, managedPath, resolveWorkspace } from "./workspace-fs.js";
+export { atomicWriteFile, atomicWriteText, atomicWriteJson } from "./workspace-fs.js";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import {
   canonicalJson,
   computeControlMapDigest,
   computeRunPlanDigest,
   computeScenarioDigest,
-  resolveContractsDir,
   sha256Hex,
   validateContract,
   type ContractKind
@@ -45,8 +34,14 @@ import {
 import { canPromoteRepairProposal, evaluateRunVerdict, validateAndApplyLocatorRepair, verifyRepairEvidence } from "../policy/verifier.js";
 import { parsePrdSource, validatePrdModuleId } from "../prd/store.js";
 import { validateWorkspaceId } from "./identifiers.js";
+import { seedResourcePaths } from "../runner/recipes.js";
 
 const directories = ["specs", "maps", "plans", "runs", "bugs", "repairs", "reports", "testability", "auth", "prd"] as const;
+export function reservedWorkspaceRoot(name: string) {
+  const root = name.toLowerCase();
+  return root.startsWith("state.sqlite") || root === "workspace-summary.md" || root === "explore" || directories.some(dir => dir === root);
+}
+const mapRegistration = Symbol("map registration only");
 type LedgerWriteIntent = WriteIntentRecord & { run_id: string };
 const prdDocColumns = "prd_id, module_id, title, source_format, source_name, sha256, section_count, total_chars, stored_rel_path, imported_at";
 const outlineColumns = "section_id, ordinal, heading, level, line_start, line_end, char_count";
@@ -62,69 +57,12 @@ export interface PitfallQueryOptions {
   increment_hits?: boolean;
 }
 
-export function atomicWriteFile(targetPath: string, content: string | Buffer): void {
-  const directory = dirname(targetPath);
-  mkdirSync(directory, { recursive: true });
-  const temp = join(directory, `.${basename(targetPath)}.${randomUUID()}.tmp`);
-  const fd = openSync(temp, "wx", 0o600);
-  try {
-    try {
-      writeFileSync(fd, content, "utf8");
-      if (process.platform !== "win32") fchmodSync(fd, 0o600);
-      fsyncSync(fd);
-    } finally {
-      closeSync(fd);
-    }
-    renameSync(temp, targetPath);
-  } catch (error) {
-    unlinkSync(temp);
-    throw error;
-  }
-}
-
-export function atomicWriteText(targetPath: string, content: string): void {
-  atomicWriteFile(targetPath, content);
-}
-
-function jsonArtifact(data: unknown): string {
-  const json = JSON.stringify(data, null, 2);
-  if (json === undefined) throw new TypeError("Expected a JSON value");
-  return `${json}\n`;
-}
-
-export function atomicWriteJson(targetPath: string, data: unknown): void {
-  atomicWriteText(targetPath, jsonArtifact(data));
-}
 
 function validateForStorage(kind: ContractKind, contract: unknown): void {
   const result = validateContract(kind, contract);
   if (!result.valid) throw new ContractError(result.errors.join("\n"));
 }
 
-function resolveWorkspace(path: string): string {
-  if (!path.trim()) throw new Error("An external workspace path is required");
-  const absolute = resolve(path);
-  let ancestor = absolute;
-  while (!existsSync(ancestor)) ancestor = dirname(ancestor);
-  const workspace = resolve(realpathSync(ancestor), relative(ancestor, absolute));
-  const repoRoot = realpathSync(dirname(resolveContractsDir()));
-  const fromRepo = relative(repoRoot, workspace);
-  if (fromRepo === "" || (!isAbsolute(fromRepo) && fromRepo !== ".." && !fromRepo.startsWith(`..${sep}`))) {
-    throw new Error("Workspace must be outside the Green Proof repository");
-  }
-  return workspace;
-}
-
-function assertPathSegment(segment: string): void {
-  if (!segment || segment === "." || segment === ".." || /[\\/:\x00]/.test(segment)) {
-    throw new PolicyError(`Invalid workspace path segment: ${JSON.stringify(segment)}`);
-  }
-}
-
-function rejectSymlink(path: string): void {
-  const stat = lstatSync(path, { throwIfNoEntry: false });
-  if (stat?.isSymbolicLink()) throw new PolicyError(`Managed workspace path must not be a symlink: ${path}`);
-}
 
 function tokenizeChinese(text: string): string {
   return text.replaceAll("\0", " ").replace(/\p{Script=Han}/gu, " $& ");
@@ -175,14 +113,26 @@ export class WorkspaceLedger {
   private readonly db: DatabaseSync;
   private readonly owner = randomUUID();
 
-  constructor(workspacePath: string) {
+  static registerControlMap(workspacePath: string, map: ControlMapContract): void {
+    const ledger = new WorkspaceLedger(workspacePath, mapRegistration);
+    try { ledger.saveControlMap(map); }
+    finally { ledger.close(); }
+  }
+
+  constructor(workspacePath: string, purpose?: typeof mapRegistration) {
     this.workspacePath = resolveWorkspace(workspacePath);
     mkdirSync(this.workspacePath, { recursive: true });
-    for (const directory of directories) mkdirSync(this.managedPath(directory), { recursive: true });
+    for (const directory of purpose === mapRegistration ? ["maps"] : directories) mkdirSync(this.managedPath(directory), { recursive: true });
     for (const file of ["state.sqlite-wal", "state.sqlite-shm", "state.sqlite-journal"]) this.managedPath(file);
     this.db = new DatabaseSync(this.managedPath("state.sqlite"));
     try {
       this.db.exec("PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL;");
+      if (purpose === mapRegistration) {
+        this.db.exec(`CREATE TABLE IF NOT EXISTS control_maps (
+          id TEXT NOT NULL, version INTEGER NOT NULL, digest TEXT NOT NULL, json TEXT NOT NULL, PRIMARY KEY(id, version));
+          CREATE TABLE IF NOT EXISTS pending_artifacts (path TEXT PRIMARY KEY, content TEXT NOT NULL)`);
+        return;
+      }
       this.transaction(() => this.db.exec(`
         CREATE TABLE IF NOT EXISTS sealed_scenarios (
           id TEXT NOT NULL, version INTEGER NOT NULL, digest TEXT NOT NULL, json TEXT NOT NULL,
@@ -286,14 +236,7 @@ export class WorkspaceLedger {
   }
 
   private managedPath(...segments: string[]): string {
-    let current = this.workspacePath;
-    if (realpathSync(current) !== current) throw new PolicyError("Managed workspace path changed to a symlink");
-    for (const segment of segments) {
-      assertPathSegment(segment);
-      current = join(current, segment);
-      rejectSymlink(current);
-    }
-    return current;
+    return managedPath(this.workspacePath, ...segments);
   }
 
   resolveAuthDirectory(): string {
@@ -467,6 +410,15 @@ export class WorkspaceLedger {
       cleanupRequired: row.cleanup_required == null ? undefined : !!row.cleanup_required };
   }
 
+  bindLegacyExternalAuth(run: RunRecordContract, fingerprint: string) {
+    const changed = this.db.prepare(`UPDATE plan_snapshots SET auth_fingerprint = ?
+      WHERE run_id = ? AND digest = ? AND auth_mode = 'external_storage_state' AND auth_fingerprint IS NULL`)
+      .run(fingerprint, run.run_id, run.plan_sha256);
+    if (!changed.changes && this.getRunSnapshot(run)?.fingerprint !== fingerprint) {
+      throw new PolicyError("Reconciliation requires the original target-origin session identity");
+    }
+  }
+
   workspaceFile(file: string): string {
     const subpath = relative(this.workspacePath, resolve(file));
     if (!subpath || isAbsolute(subpath) || subpath === ".." || subpath.startsWith(".." + sep)) {
@@ -486,10 +438,26 @@ export class WorkspaceLedger {
   private acquireOwnership(runId: string, plan: RunPlanContract, marker: string, activity: "execute" | "reconcile") {
     const origin = new URL(plan.target.base_url).origin;
     const writeCapable = Number(activity === "reconcile" || plan.authorization.scope_mode !== "readonly_session");
+    const resources = (p: RunPlanContract, m: string) => {
+      const scenario = this.getVerifiedSealedScenario(p.scenario_ref.scenario_id, p.scenario_ref.version);
+      if (!scenario || scenario.sealed?.scenario_sha256 !== p.scenario_ref.scenario_sha256) throw new PolicyError("Missing sealed resource ownership scenario");
+      return seedResourcePaths(p, m, scenario);
+    };
+    const paths = resources(plan, marker);
     const locks = this.db.prepare(`SELECT * FROM active_runs WHERE run_id = ?
-      OR (? = 1 AND write_capable = 1 AND target_origin = ? AND run_marker = ?)`).all(runId, writeCapable, origin, marker);
+      OR (? = 1 AND write_capable = 1 AND target_origin = ?)`).all(runId, writeCapable, origin);
     for (const lock of locks) {
-      if (liveOwner(lock)) throw new PolicyError("Active run already owns this run or target marker");
+      if (liveOwner(lock)) {
+        if (lock.run_id === runId || lock.run_marker === marker) throw new PolicyError("Active run already owns this run or target marker");
+        if (paths.size) {
+          const run = this.getRunRecord(String(lock.run_id));
+          const other = run && this.getPlanSnapshot(run);
+          if (!other || [...resources(other, String(lock.run_marker))].some(key => paths.has(key))) {
+            throw new PolicyError("Active run already owns this target resource");
+          }
+        }
+        continue;
+      }
       this.db.prepare("DELETE FROM active_runs WHERE run_id = ?").run(lock.run_id!);
     }
     const now = new Date().toISOString();
@@ -531,6 +499,7 @@ export class WorkspaceLedger {
   }
 
   beginRun(record: RunRecordContract, plan: RunPlanContract, authMeta: RunAuthMeta = { authMode: "none" }): string {
+    if (authMeta.authMode !== "none" && !authMeta.fingerprint) throw new PolicyError("Missing target-origin session identity");
     validateForStorage("run-record", record);
     validateForStorage("run-plan", plan);
     if (record.phase !== "executing" || record.release_gate_eligible || record.overall_verdict !== "INCOMPLETE" ||
@@ -622,9 +591,13 @@ export class WorkspaceLedger {
   }
 
   recordWriteIntent(runId: string, intent: WriteIntentRecord): void {
+    this.recordWriteIntents(runId, [intent]);
+  }
+
+  recordWriteIntents(runId: string, intents: WriteIntentRecord[]): void {
     this.managedPath("runs", runId, "run.json");
     this.transaction(() => {
-      this.upsertWriteIntent(runId, intent);
+      for (const intent of intents) this.upsertWriteIntent(runId, intent);
       const record = this.getRunRecord(runId);
       if (!record) return;
       record.write_intents = this.getWriteIntents(runId);

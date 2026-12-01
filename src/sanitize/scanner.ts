@@ -78,7 +78,8 @@ export function scanDirectoryForSanitization(targetDir: string, options?: { bloc
       if (entry.isDirectory()) {
         if (skippedDirectories.has(name)) skipped_files++;
         else scanDirectory(path);
-      } else if (isSensitiveFile(name) || /(?:^|\/)auth\/[^/]+\.json$/i.test(file)) {
+      } else if (isSensitiveFile(name) || /(?:^|\/)auth\/[^/]+\.json$/i.test(file) ||
+          /(?:^|\/)explore\/[^/]+\/(?:capability\.key|session\.sqlite(?:-wal|-shm|-journal)?)$/i.test(file)) {
         findings.push({ file, rule: "sensitive_filename", severity: "error", excerpt: "[sensitive file not opened]" });
         skipped_files++;
       } else if (name === ".git" || !entry.isFile() || binaryExtensions.has(extname(name))) {

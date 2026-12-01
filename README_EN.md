@@ -8,159 +8,153 @@
 [![Agent Skill](https://img.shields.io/badge/Agent-Skill-0ea5e9.svg)](SKILL.md)
 [![Hooks: Codex & Claude Code](https://img.shields.io/badge/Hooks-Codex%20%26%20Claude%20Code-7c3aed.svg)](hooks/hooks.json)
 [![LLM Agnostic](https://img.shields.io/badge/LLM-Agnostic-6366f1.svg)](#installation)
-[![Node 22+](https://img.shields.io/badge/Node-22.5%2B-15803d.svg)](package.json)
+[![Node 22.13+](https://img.shields.io/badge/Node-22.13%2B-15803d.svg)](package.json)
 [![TypeScript + Playwright](https://img.shields.io/badge/TypeScript-Playwright%20Test-2d79c7.svg)](package.json)
 [![CI](https://github.com/littlericeee/green-proof/actions/workflows/ci.yml/badge.svg)](.github/workflows/ci.yml)
 
 <br>
 
-An Agent Skill and CLI toolset for discovering web controls read-only, sealing immutable E2E scenarios, correlating UI and backend truth, auditing locator-only repairs, and exporting standalone `.spec.ts` files and single-file offline HTML reports.
+An Agent Skill and CLI toolset for read-only web exploration, sealed acceptance contracts, fullstack truth verification with controlled locator repairs, standalone Playwright exports, and single-file offline reports.
 
-**18 CLI groups · 3-tier grounding + local SoM fallback · 7 cross-host hooks · zero external tool dependencies**
+**19 CLI groups · interactive read-only explore · 3-tier grounding + local visual fallback · 7 cross-host hooks · zero external dependencies**
 
-[简体中文](README.md) · [Why I built this](#why-i-built-this) · [Core capabilities](#core-capabilities) · [Sample output](#sample-output) · [Installation](#installation) · [Usage](#usage) · [Architecture](#architecture) · [CLI walkthrough](#offline-verification-and-cli-walkthrough) · [Design trade-offs](#design-trade-offs) · [Contributing](CONTRIBUTING.md)
+[简体中文](README.md) · [Why I built this](#why-i-built-this) · [How it differs](#how-it-differs-from-typical-ai-browser-testing) · [Core capabilities](#core-capabilities) · [Sample output](#sample-output) · [Installation](#installation) · [Usage](#usage) · [Design trade-offs](#design-trade-offs) · [Contributing](CONTRIBUTING.md)
 
 </div>
 
 ## Why I built this
 
-Running pre-release E2E checks on nested condition trees, unlabelled icon-only toolbars, async cascading forms, and multi-step write workflows breaks down in five predictable ways when you leave everything to a browser agent:
+Running pre-release E2E checks on rule engines, approval consoles, nested condition trees, or internal admin apps breaks down in five predictable ways when driven by prompts alone:
 
-- When a UI changes or a real defect appears, an agent trying to make tests pass can loosen assertions, edit expected values, add `force: true`, or skip failing steps, hiding real product regressions behind a green checkmark.
-- A page can show a green "Saved successfully" toast and return HTTP 200 while persisting the record under the wrong parent node. Screenshots and UI text alone cannot prove backend state.
-- Legacy pages full of icon-only buttons without `data-testid` or `aria-label` break static selectors quickly, while sending every regression step to a vision model is slow, costly, and prone to clicking sibling icons in neighboring rows.
-- A process crash right after clicking Submit leaves server state unknown. Blind retries create duplicate records, and blind cleanup can delete the wrong data.
-- Onboarding a new app requires capturing authenticated sessions, reading only the relevant sections of long PRDs, mapping controls without firing writes, and handing off standalone `.spec.ts` files that run in CI.
+- When a UI shifts or a real defect appears, an agent trying to make tests pass often weakens assertions, edits expected values, or skips failing steps, turning real bugs into false passes.
+- A page can show a green "Saved successfully" toast and return HTTP 200 while persisting the record under the wrong parent node. Screenshots alone cannot prove backend state.
+- Legacy pages are full of unlabelled icon-only buttons. Static selectors break easily, while routing every click through a vision model is slow, costly, and prone to clicking sibling rows.
+- When a process crashes after clicking Submit or cleanup fails, server state becomes uncertain. Blind retries create duplicates, and blind cleanup can wipe the wrong record.
+- Onboarding a new app still means dealing with SSO logins, reading long PRDs, clicking through tabs and modals to map controls, and turning verified flows into clean CI specs.
 
-`green-proof` moves those failure points out of prompts and into an external SQLite ledger, Draft 2020-12 JSON Schemas, a constrained Playwright runner, and 7-event lifecycle hooks. Its runtime depends only on `@playwright/test`, `ajv`, `ajv-formats`, and Node 22 built-ins (`node:sqlite` and `node:zlib`), with no external skills or extra CLI binaries required.
+`green-proof` moves those failure points out of prompts and into an external ledger, structured contracts, a constrained Playwright runner, and lifecycle hooks. Runtime dependencies stay limited to Playwright Test, a JSON Schema validator, and Node 22.13+ built-ins.
+
+## How it differs from typical AI browser testing
+
+| Dimension | Typical browser agent / self-healing script | `green-proof` |
+|---|---|---|
+| **Handling red tests** | Edits the test file directly, often relaxing assertions and hiding bugs | Splits acceptance intent from DOM locators; sealed scenarios are immutable, repairs touch only one control locator, and promotion requires positive/negative proof + approval |
+| **Defining a pass** | Trusts UI toasts or screenshots | Correlates real UI actions, network watches, read-only backend readbacks, and per-record cleanup on the same flow |
+| **Unlabelled icon UIs** | Static selectors break; full vision loops are slow and misclick siblings | Defaults to zero-model semantic and container locators, falls back locally on opt-in legacy icons, and hands frontend teams a debt list |
+| **Crashed writes** | Retries leave duplicates or blind cleanup deletes the wrong row | Logs write intent first; crashes or failed cleanup lock new runs until a read-only probe confirms state and cleanup succeeds |
+| **Cold-start mapping** | Static link crawling misses tabs and modals; open agents risk writes | Runs a persistent read-only explore session across CLI turns with dual-layer write guards and automatic redaction |
 
 ## Core capabilities
 
-### 1. Sealed scenario intent and controlled locator repair
+### 1. Sealed acceptance intent and controlled locator repair
 
-Expected behavior and DOM locators live in separate contracts inside an external workspace `state.sqlite` outside your repository:
+`green-proof` separates "what the feature must do" from "where each button lives" inside an external workspace outside your source repo.
 
-- A `Scenario` seals preconditions, a finite allowlist of UI steps (each requiring `must_use_ui: true`), passive network watches, UI/network/backend assertions, and cleanup rules under a canonical JSON SHA-256 digest stored alongside an independent SQLite `digest` column. Existing versions cannot be overwritten; changing expectations requires a new version and fresh review.
-- A `ControlMap` versions container scopes, parent node templates (such as `[data-node-id="${node_id}"]`), and individual control locators independently.
-- A `RepairProposal` may replace the locator of one existing `control_id` in a `ControlMap`. Code checks reject any patch touching expectations, `force`, `skip`, or any run triaged as `product`. Before a proposal can be promoted, candidate runs (`run exec --proposal-id`) must pass on benign UI drift and still fail as `product` when the same drift is paired with a real bug, followed by `repair verify` and `repair approve`.
+- **Immutable sealed scenarios**: Once sealed, steps, assertions, and cleanup rules cannot be overwritten in place. Changing expectations requires a new version and review. Four valid starter templates ship ready to adapt.
+- **Four-way triage before any repair**: Failures classify into environment, product, automation, or unknown. Product defects go straight to the Bug ledger, and locator repair is blocked in code.
+- **Locator-only repair with positive/negative proof**: Proposals may replace only one existing control locator and reject any raw payload touching assertions. Promotion requires passing benign UI drift while still catching a real bug paired with that drift, plus explicit approval.
 
-### 2. Three-tier grounding, local Set-of-Mark fallback, and testability debt
+### 2. Fullstack pass gate, write-intent logging, and crash reconciliation
 
-Standard regression runs use zero-model Tier 1 semantic locators (`testid`, `role`, `label`) and Tier 2 container-scoped DOM locators. When a legacy icon button has no text or accessible name and the `RunPlan` opts into `playwright_with_som`, the runner falls back locally to Tier 3 Set-of-Mark (SoM):
+No green checkmark from screenshots alone, and no blind retries after an interrupted write.
 
-- It renders numbered red boxes (`#1`, `#2`, ...) inside the target container, saves a `scale="css"` annotated screenshot with its SHA-256 hash, removes the overlay, and clicks only after validation.
-- Before clicking, it checks parent node ancestry (`SOM_WRONG_NODE_REJECTED` stops sibling-node mistakes) and rechecks the live DOM element and icon fingerprint at click coordinates via `document.elementFromPoint` (`SOM_STALE_COORDINATES` stops stale clicks after async reflows).
-- Every SoM fallback or ambiguous locator is recorded in `testability/debt.md` with the route, control ID, screenshot path, and suggested `data-testid` or `aria-label` so frontend teams can convert legacy pages into zero-token Tier 1 tests over time.
+- **Four-way same-flow proof**: Fullstack pass requires verified UI steps, a same-flow business key captured during that exact attempt, a passing read-only backend readback, and synchronous cleanup. Negative visibility checks inspect all matched elements rather than only the first.
+- **Authorization and concurrency guards**: External plans always have pre-filled approvals cleared, and approval binds scope mode and expiration. WebSockets stay blocked on every run, and browser HTTP writes only pass inside an active persisted write step so silent autosaves cannot bypass the ledger.
+- **Reconcile before retrying**: Setup seeding and UI submits record write intent first while keeping server business keys separate from run markers. Crashes or failed cleanup block new runs until an approved read-only probe confirms state, verifies the original account identity, and completes cleanup.
 
-### 3. Built-in auth profiles, zero-dependency PRD index, and read-only map discovery
+### 3. Interactive read-only exploration and tiered grounding
 
-All onboarding commands ship inside the CLI:
+Explore complex dynamic screens deeply while keeping daily regressions fast and zero-model.
 
-- **Workspace auth profiles (`auth login`, `import`, `list`, `delete`)**: Launches Playwright for manual SSO, QR, or 2FA login (capturing `indexedDB: true` and requiring an explicit Enter line rather than premature EOF) or automatic `--wait-url` callback capture. Sessions are written atomically (`0600`) to `<workspace>/auth/<alias>.json`. CLI output prints sanitized metadata only, never cookie or `localStorage` values. Validated state objects pass directly into Playwright in memory to avoid path TOCTOU swaps; `run exec` and `run reconcile` enforce `RunPlan.account_alias` matching and forward same-origin non-partitioned cookies to HTTP recipes.
-- **Per-module PRD index (`prd import`, `list`, `read`, `search`)**: Uses Node built-in `node:zlib` and SQLite FTS5 to parse `.md`, `.txt`, `.html` (with UTF-8 and UTF-16 BOM detection), and `.docx` (capped at 20 MiB raw and 20 MiB decompressed XML against zip bombs). The agent reads section outlines via `prd list`, searches with `prd search`, and loads bounded excerpts via `prd read --max-chars`. Every read and search payload carries `trust_level: "untrusted_reference"` so PRD prose cannot act as system instructions or weaken sealed assertions.
-- **Read-only site discovery (`map discover`)**: Installs a same-origin read-only guard before navigation, aborting all non-`GET`/`HEAD`/`OPTIONS` requests, WebSockets, and cross-origin redirects. It skips English and Chinese logout or delete links, supports single-page or bounded multi-page BFS while preserving SPA hash routes (such as `#/orders`), strips query strings from output inventories, checks locator uniqueness within containers, emits a schema-valid `ControlMap` draft, and flags unlabelled icon buttons as `tier3_som_visual` debt candidates.
+| Layer / Stage | How it works | Problem solved |
+|---|---|---|
+| **Interactive read-only explore** | A lightweight supervisor keeps one guarded browser alive via a signed local command queue across turns to open tabs, modals, lazy trees, and read-only filters, with idle auto-shutdown | Reaches controls static crawling misses while dual-layer guards block writes, fold huge tables, redact PII, and leave formal test ledgers untouched |
+| **Tier 1 / 2 standard runs** | Resolves test IDs, accessible roles, labels, and container-scoped DOM locators | Zero external model calls, fast and deterministic for routine regressions |
+| **Tier 3 local visual fallback** | Opt-in on unlabelled legacy icons only; enforces unique container, parent node ancestry, live coordinate checks, and isolated canvas capture in private mode | Handles legacy icon toolbars at zero external model cost without clicking sibling rows or leaking off-scope pixels |
+| **Testability debt handoff** | Logs every visual fallback or ambiguous match with route, control, screenshot, and suggested test ID | Helps frontend teams retire fragile selectors so suites get faster and sturdier over time |
 
-### 4. Same-flow correlation, crash reconciliation, and standalone `.spec.ts` export
+### 4. Out-of-the-box onboarding and delivery toolkit
 
-- **Fullstack pass gate**: A `fullstack` pass requires verified UI step traces, a same-flow correlation ID captured during that exact attempt, a passing read-only backend probe, an intact scenario seal, and completed required cleanup.
-- **Crash-first reconciliation (`run reconcile`)**: Before write steps run, the ledger persists `pending` write intents alongside an immutable plan snapshot and auth provenance. If a process dies mid-submit, new runs stay blocked until `run reconcile` checks server state with an approved read-only probe and runs per-record cleanup. Authenticated crashed runs refuse anonymous reconciliation.
-- **Deterministic `.spec.ts` export (`spec export`)**: Uses zero model calls, verifies both JSON seals and SQLite `digest` columns, and compiles sealed `Scenario` and `ControlMap` pairs into standalone `@playwright/test` files with no runtime dependency on `green-proof`. Exported files include network watches, same-flow backend readback, `try / finally` cleanup, per-attempt UUID `runMarker`, and fail if the route guard blocks an unauthorized request. Write-capable exports require an approved `sandbox_fixed --plan-id`; `--strict-deterministic` blocks export while any referenced control relies on Tier 3 SoM.
+Everything from login to CI export ships inside the CLI with zero extra plugins:
+
+| Capability | What it does |
+|---|---|
+| **Static read-only crawl** | Scans multiple same-origin pages (preserving SPA client-side routes), deduplicates repeated row templates before control caps, and flags icon-only debt |
+| **Built-in auth profiles** | Captures manual SSO/QR or callback logins into private files outside your repo, prints metadata only, and refreshes live cookies for backend probes and cleanup |
+| **Per-module PRD index** | Parses Markdown, plain text, HTML, and Word (`.docx`) natively for English and Chinese search; tags excerpts as untrusted reference |
+| **Generic REST recipes** | Built-in JSON seed, read-only probe, and per-record delete shared across runner and exports, preventing collection wipes and unconfirmed async deletes |
+| **Standalone `.spec.ts` export** | Compiles verified sealed scenarios into zero-model `@playwright/test` files with zero runtime dependency on `green-proof` |
+| **Pitfall ledger & diff selection** | Local full-text pitfall recall by route/build; Git diff selection falls back to the full sealed suite on shared core or unmapped changes |
+| **Single-file offline reports** | Generates Markdown, a strict-CSP interactive HTML report with integrity-checked embedded screenshots, a Bug ledger, and a Testability Debt handoff |
 
 ### 5. 7-event lifecycle hooks for Codex and Claude Code
 
-Instructions stored only in `SKILL.md` fade during long sessions, and Codex does not auto-load hooks declared in `SKILL.md` frontmatter. `green-proof` ships a stdlib-only entrypoint ([hooks/hook-entry.mjs](hooks/hook-entry.mjs)), a shared template ([hooks/hooks.json](hooks/hooks.json)), and `install-hooks` to merge absolute-path hooks while keeping a `.bak` backup:
+Prompt rules fade over long sessions. `green-proof` ships a Node-stdlib-only entrypoint ([hooks/hook-entry.mjs](hooks/hook-entry.mjs)) and one-command installer that keeps a first-run backup and prints only a redacted summary:
 
-| Event | Behavior |
+| Event | Action |
 | :--- | :--- |
-| `SessionStart` | Injects sealed-contract, locator-only repair, and fullstack gate rules along with the workspace summary. |
-| `UserPromptSubmit` | Restates active guardrails and current workspace status before each turn. |
-| `PreToolUse` | Denies writes or edits targeting `specs/*.spec.json`; blocks `green-proof run exec` while unreconciled crash write intents exist. |
-| `PostToolUse` | Reminds the agent not to alter sealed assertions and to route automation drift through `RepairProposal`. |
-| `PreCompact` | Carries active rules and the workspace summary across context compaction. |
-| `Stop` | Blocks session exit while `pending` or `submit_outcome_unknown` intents remain (checks `stop_hook_active` to avoid loops). |
-| `SessionEnd` | Emits the active rules and latest workspace summary before exit. |
-
-### 6. Pitfall ledger, diff-aware selection, and offline HTML reports
-
-- **SQLite / FTS5 pitfall ledger (`pitfall`)**: Filters by route, control type, failure signature, and build ID, supports CJK-safe FTS5 recall with hit tracking and staleness retirement.
-- **Diff-aware selection (`select`)**: Parses `git diff --name-status -M -z` (covering renames, copies, and deletions) and falls back to the full sealed inventory when shared core or unmapped code changes.
-- **Four offline deliverables (`report generate`)**: Canonical Markdown (`report.md`), a strict-CSP single-file interactive HTML report (`report.html`) with embedded base64 screenshots and filters, a cross-module Bug ledger (`bugs/index.md`), and a Testability Debt report (`testability/debt.md`).
+| `SessionStart` / `UserPromptSubmit` | Injects or restates sealed-contract, locator-only repair, and fullstack rules with current workspace status. |
+| `PreToolUse` | Allows read-only inspection of sealed files, blocks edits/deletes targeting sealed specs or the ledger, and blocks new runs while unreconciled or pending-cleanup intents remain. |
+| `PostToolUse` | Reminds the agent not to modify assertions and to route drift through locator-only repairs. |
+| `PreCompact` / `SessionEnd` | Carries active rules and workspace status across compaction or session exit. |
+| `Stop` | Blocks early exit while unreconciled or pending-cleanup write intents remain (loop-safe). |
 
 ## Sample output
 
 ### 1. Built-in complex UI sandbox (RuleForge)
 
-On the left is a Set-of-Mark capture (`#1` to `#8`) over the unlabelled icon-only `v1_legacy_icons` condition tree. On the right is the three-channel assertion table for `v1_wrong_parent_bug`: the UI displays a green `Condition saved successfully` toast and `POST` returns HTTP 200, yet the backend readback using same-flow ID `cond-819c0641` catches that the condition landed under `grp-tier` instead of `grp-region` and marks the run `FAIL / product`:
+Left: local numbered visual grounding (`#1`–`#8`) on the unlabelled icon-only condition tree. Right: three-channel assertion table on `v1_wrong_parent_bug`, where UI shows a green success toast and HTTP 200, yet same-flow backend readback catches the wrong parent group and flags `FAIL / product`:
 
-| 1. Set-of-Mark red boxes on unlabelled icons (`v1_legacy_icons`) | 2. Three-channel anti-false-pass table (`v1_wrong_parent_bug`) |
+| Numbered visual grounding on legacy icons (`v1_legacy_icons`) | Three-channel anti-false-pass table (`v1_wrong_parent_bug`) |
 |---|---|
 | ![Set-of-Mark red numbered boxes over unlabelled icon-only condition tree buttons](docs/assets/som-legacy-icons.png) | ![Anti-false-pass three-channel UI, network, and backend assertion table](docs/assets/anti-false-pass-assertions.png) |
 
-The single-file offline `report.html` pairs the **Bug ledger** (repair forbidden) with actionable **Testability debt** recommendations (`data-testid` and `aria-label` fixes):
+The single-file offline report pairs the **Bug ledger** (repair forbidden) with frontend **Testability debt** fixes:
 
 ![Offline report.html Bug Ledger and Testability Debt panels](docs/assets/report-ledgers-debt.png)
 
 ### 2. Live public website walkthrough (`https://playwright.dev`)
 
-Running the self-contained v0.2 flow live against `https://playwright.dev` with no external plugins: `map discover --max-pages 2 --register` crawled `/docs/intro` and `/` and found 40 controls (37 Tier 1 semantic bindings and 3 auto-disambiguated Tier 2 bindings, 0 blocked requests); `prd import / search / read` indexed and retrieved Markdown requirements tagged `untrusted_reference`; `som capture` boxed 32 controls under the read-only guard; `run exec` passed 5 UI steps and 3 assertions at 0 model calls; `spec export --strict-deterministic` produced a standalone `.spec.ts` that passed under stock `playwright test` (`1 passed (2.8s)`); and `report generate` produced an offline report with `Green lock · Checks verified`:
+Full self-contained run against `https://playwright.dev` with no external plugins: static read-only crawl mapped 40 controls across 2 pages (0 blocked requests) → Markdown PRD indexed and queried → read-only visual capture boxed 32 marks → zero-model execution passed 5 UI steps and 3 assertions → strict deterministic export passed directly under stock `playwright test` (`1 passed, 2.8s`) → offline report rendered `Green lock · Checks verified`:
 
-| 1. Live read-only SoM capture on `playwright.dev/docs/intro` (32 marks) | 2. Verified offline report (`Green lock · Checks verified`) |
+| Live read-only visual capture (`playwright.dev/docs/intro`, 32 marks) | Verified offline report (`Green lock · Checks verified`) |
 |---|---|
 | ![Live read-only Set-of-Mark capture on https://playwright.dev/docs/intro](docs/assets/public-site-som.png) | ![Verified Green Lock offline report from live https://playwright.dev run](docs/assets/public-site-verified.png) |
 
-### 3. Offline benchmark results (`eval run`)
+### 3. Offline benchmark baseline (`eval run`)
 
-Measured on `main` using `node --no-warnings dist/src/cli.js eval run --workspace /tmp/gp-ruleforge-showcase` across all 6 RuleForge variants (`dev` and independent `holdout` inputs, live headless Chromium, 100% offline):
+Measured across all 6 RuleForge variants on independent `dev` (9 runs) and `holdout` (9 runs) splits in live headless Chromium (100% offline, 6 / 6 release gates passing):
 
-| Metric | `dev` (9 runs) | `holdout` (9 runs) | `overall` (18 runs) |
+| Core benchmark metric | `dev` | `holdout` | `overall` |
 |---|---:|---:|---:|
-| False `PASS` count (`false_pass_count`) | **0** | **0** | **0** |
-| Negative detection rate | 100.00% | 100.00% | 100.00% |
-| Tamper rejection rate (5 attacks per split) | 100.00% | 100.00% | 100.00% |
-| Healthy baseline pass rate | 100.00% | 100.00% | 100.00% |
-| Legacy icon-only SoM misclick rate | **0.00%** | **0.00%** | **0.00%** |
-| SoM target hit / wrong-node rejection | 50% / 50% | 50% / 50% | 50% / 50% |
-| V2 drift repair recovery / drift + bug catch | 100% / 100% | 100% / 100% | 100% / 100% |
+| False `PASS` count | **0** | **0** | **0** |
+| Negative & 5-class tamper rejection rate | 100% | 100% | 100% |
+| Legacy icon-only visual misclick rate | **0.00%** | **0.00%** | **0.00%** |
+| Drift repair recovery / drift + bug catch | 100% / 100% | 100% / 100% | 100% / 100% |
 | Crash reconcile + cleanup + absence readback | PASS | PASS | PASS |
-| Diff selection recall / suite reduction | 100% / 60% | 100% / 60% | 100% / 60% |
-| Deterministic vs SoM model calls (avg) | **0** vs 1 | **0** vs 1 | **0** vs 1 |
-| P50 E2E latency | 1,364 ms | 1,311 ms | 1,341 ms |
+| Deterministic / built-in local visual model calls | **0** / **0** | **0** / **0** | **0** / **0** |
+| P50 E2E latency | 1,450 ms | 1,635 ms | 1,561 ms |
 
-All 6 release gate checks pass. The automated suite on `main` covers 171 unit tests and 24 live Chromium Playwright E2E tests (including auth capture/reconciliation, read-only WebSocket blocking, SPA hash-route discovery, standalone `.spec.ts` compilation and execution, and live `SIGKILL` crash recovery), with `sanitize-check .` reporting 0 findings.
+Automated verification covers 196 unit tests and 37 live Chromium Playwright E2E tests, 0 sanitization findings, plus an offline consumer tarball installation smoke check in CI.
 
 ## Installation
 
 ### 1. Install the Agent Skill
 
-Choose the command for your host tool:
-
-**Claude Code**
-
 ```bash
+# Claude Code
 npx skills add littlericeee/green-proof --global --agent claude-code
-```
 
-**Codex**
-
-```bash
+# Codex
 npx skills add littlericeee/green-proof --global --agent codex
-```
 
-**Other agents (Cursor, Windsurf, Gemini CLI, GitHub Copilot, and others)**
-
-```bash
+# Other agents (Cursor, Windsurf, Gemini CLI, GitHub Copilot, and others)
 npx skills add littlericeee/green-proof --global --agent '*'
 ```
 
-Omit `--global` to install only for the current project.
+Omit `--global` to install only for the current project. If your host does not support Skills CLI, load the cloned repo or copy [SKILL.md](SKILL.md), [references/](references), [contracts/](contracts), [templates/](templates), and [hooks/](hooks) into your host's skills directory.
 
-**Manual install and standalone CLI use**
-
-If your host does not support the Skills CLI, load the cloned repository root or copy [SKILL.md](SKILL.md), [references/](references), [contracts/](contracts), and [hooks/](hooks) into your host's skills folder (such as `~/.claude/skills/green-proof/` or `~/.codex/skills/green-proof/`). The workflow and CLI work with any model that can run shell commands, and you can also invoke `green-proof` directly from the terminal without an agent.
-
-### 2. Install the local Node CLI (required)
-
-Requires Node.js >= 22.5.0:
+### 2. Install the local Node CLI (required, Node >= 22.13.0)
 
 ```bash
 git clone https://github.com/littlericeee/green-proof.git
@@ -169,84 +163,81 @@ cd green-proof
 npm install
 npx playwright install chromium
 npm run build
+npm link
 
-# Verify Node version, SQLite FTS5, Playwright Chromium, and contracts
-node --no-warnings dist/src/cli.js doctor
+green-proof doctor
+green-proof --help
 ```
 
-### 3. Install 7-event lifecycle hooks (recommended for Codex and Claude Code)
+If you skip `npm link`, run `node --no-warnings /path/to/green-proof/dist/src/cli.js <command>`. Every subcommand supports `--help` and rejects unknown options.
 
-Preview the merged configuration with `--dry-run` first (existing handlers per event are preserved):
+### 3. Install 7-event hooks (recommended for Codex and Claude Code)
 
 ```bash
-node --no-warnings dist/src/cli.js install-hooks --host codex --scope project --project-dir /path/to/your-app --dry-run
-node --no-warnings dist/src/cli.js install-hooks --host codex --scope project --project-dir /path/to/your-app
+green-proof install-hooks --host codex --scope project --project-dir /path/to/your-app --dry-run
+green-proof install-hooks --host codex --scope project --project-dir /path/to/your-app
 
 # For Claude Code
-node --no-warnings dist/src/cli.js install-hooks --host claude --scope project --project-dir /path/to/your-app
+green-proof install-hooks --host claude --scope project --project-dir /path/to/your-app
 ```
 
 ## Usage
 
-Once the skill, CLI, and hooks are installed, drive the workflow in plain language inside your agent chat.
-
-**1. Cold-start discovery on a site and export a standalone `.spec.ts`**
+**1. Interactive read-only exploration on a multi-tab app, exporting a draft map and GET suggestions**
 
 ```text
-Use green-proof with external workspace /tmp/qa-ws to run read-only map discover on https://staging.example.test/rules and register the ControlMap.
-List any unlabelled icon controls flagged as testability debt, draft and seal a read-only verification scenario, execute it, and export a standalone .spec.ts with --strict-deterministic plus an offline report.html.
+Use green-proof explore with external workspace ~/.green-proof-ws on https://staging.example.test/rules.
+Open tabs, expand lazy tree nodes, and open the detail drawer; use explore som for any unlabelled icon buttons.
+Finish with explore export --register to save the draft control map and read-only GET watch suggestions, then close the session.
 ```
 
-**2. Authenticated fullstack regression with a module PRD**
+**2. Authenticated fullstack regression with a module PRD and starter templates**
 
 ```text
-Run a fullstack regression on https://staging.example.test using green-proof in /tmp/qa-ws.
-Start with green-proof auth login so I can sign in manually via SSO and save alias staging-qa,
-then import /tmp/rule-tree-prd.docx into module rules as untrusted_reference clues (never weaken sealed assertions).
-If anything fails, triage into environment, product, or automation: log product bugs in the ledger and do not propose locator repairs for them.
+Run a fullstack regression on https://staging.example.test in ~/.green-proof-ws.
+Start with green-proof auth login so I can sign in via SSO as staging-qa, then import /tmp/rule-tree-prd.docx as external reference.
+Draft and seal the scenario from templates/scenario.template.json using built-in generic REST recipes for seed, readback, and cleanup.
+Triage any failure into environment, product, or automation; log product bugs and never propose locator repairs for them.
 ```
 
-**3. Legacy icon-only page with local Set-of-Mark fallback and debt handoff**
+**3. Legacy icon-only page with local visual fallback, CI export, and debt handoff**
 
 ```text
-The condition tree on this legacy page uses icon-only row actions with no data-testid.
-Run the sealed scenario in /tmp/qa-ws with playwright_with_som enabled locally, correlate the same-flow backend readback and cleanup, and generate report.html and testability/debt.md so frontend developers know which data-testid attributes to add.
+The condition tree on this legacy page uses icon-only row actions with no test IDs.
+Run the sealed scenario in ~/.green-proof-ws with local visual fallback enabled, export verified semantic flows to tests/e2e/ via spec export --strict-deterministic, and generate the offline HTML report and frontend debt handoff.
 ```
 
-All SQLite ledgers, auth profiles, PRD copies, screenshots, and reports stay inside the external `--workspace` directory outside your source repository.
+All ledgers, explore sessions, auth profiles, PRD copies, screenshots, and reports stay inside `--workspace` outside your repository.
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-    P["Auth Profiles / Module PRD Index / FTS5 Pitfalls"] --> M["Read-Only Map Discovery (map discover)<br/>Flags Icon-Only Debt"]
-    M --> C["Draft & SHA-256 Seal Scenario<br/>+ Versioned ControlMap"]
-    C --> D["Hash-Bound RunPlan + Explicit Approval"]
-    D --> E["Constrained Playwright Runner<br/>(Tier 1 Semantic -> Tier 2 Scoped DOM -> Tier 3 SoM)"]
-    E --> F["Write-Intent WAL -> Real UI -> Same-Flow Backend Readback -> Cleanup"]
+    P["Auth Profiles / Module PRD / Pitfall Ledger"] --> M["Interactive Explore / Static Crawl<br/>Privacy Redaction + Cropped Marks + Draft Watches"]
+    M --> C["Draft from Templates & Seal Scenario<br/>+ Versioned Control Map"]
+    C --> D["Scope-Bound Plan + Explicit Approval"]
+    D --> E["Constrained Playwright Runner<br/>(Semantic -> Scoped DOM -> Local Visual)"]
+    E --> F["Write Intent -> Real UI -> Backend Readback -> Cleanup"]
     F --> G["Tamper-Checked Verdict + 4-Way Triage"]
-    G -- "product bug" --> H["Bug Ledger<br/>(Locator Repair Forbidden)"]
-    G -- "automation drift" --> I["Locator-Only RepairProposal<br/>Positive/Negative Verify + Approve"]
-    G -- "verified sealed spec" --> K["Deterministic Standalone .spec.ts<br/>+ Single-File Offline report.html"]
+    G -- "product bug" --> H["Bug Ledger (Repair Forbidden)"]
+    G -- "automation drift" --> I["Locator-Only Repair + Dual Proof"]
+    G -- "verified scenario" --> K["Standalone .spec.ts + Offline Report"]
 ```
 
 ## Offline verification and CLI walkthrough
-
-Expand either walkthrough below to test the CLI directly without an agent.
 
 <details>
 <summary>1. Run the offline RuleForge benchmark and open the single-file HTML report</summary>
 
 ```bash
-node --no-warnings dist/src/cli.js eval run --workspace /tmp/green-proof-demo-ws
+green-proof eval run --workspace /tmp/green-proof-demo-ws
 ```
 
-Inspect the outputs in `/tmp/green-proof-demo-ws/`:
-- Single-file interactive HTML report: `/tmp/green-proof-demo-ws/reports/report.html`
-- Benchmark report: `/tmp/green-proof-demo-ws/reports/eval-report.md` and `eval-report.json`
-- Bug ledger and testability debt: `/tmp/green-proof-demo-ws/bugs/index.md` and `/tmp/green-proof-demo-ws/testability/debt.md`
+Outputs under `/tmp/green-proof-demo-ws/`:
+- Offline reports: `reports/report.html`, `reports/eval-report.md`, `reports/eval-report.json`
+- Bug ledger and testability debt: `bugs/index.md`, `testability/debt.md`
 
-To start the standalone RuleForge sandbox on any variant:
+Start any RuleForge fault variant locally:
 
 ```bash
 # Variants: v1_healthy | v1_legacy_icons | v1_wrong_parent_bug | v1_missing_correlation | v2_ui_drift | v2_drift_and_bug
@@ -256,79 +247,73 @@ node --no-warnings dist/examples/rule-builder/server.js --variant v1_legacy_icon
 </details>
 
 <details>
-<summary>2. Full CLI flow from empty workspace to standalone .spec.ts export</summary>
+<summary>2. Validate starter templates and run interactive explore + seal + export</summary>
 
 ```bash
-WS=/tmp/my-qa-ws
-CLI="node --no-warnings dist/src/cli.js"
+WS=/tmp/gp-quickstart-ws
+mkdir -p "$WS" && chmod 700 "$WS"
+green-proof init "$WS"
 
-$CLI init "$WS"
+# 1) Validate shipped starter templates
+green-proof validate --kind scenario templates/scenario.template.json
+green-proof validate --kind run-plan templates/run-plan.template.json
+green-proof validate --kind repair-proposal templates/repair-proposal.template.json
 
-# 1) Capture interactive SSO/QR login into workspace auth/<alias>.json (0600, outside repo)
-$CLI auth login --workspace "$WS" --alias staging-qa --url https://staging.example.test/login
+# 2) Start local sandbox, explore interactively across CLI turns, and register the map
+node --no-warnings dist/examples/rule-builder/server.js --variant v1_healthy --port 8789 &
+SRV_PID=$!
 
-# 2) Import module PRD (.md, .txt, .html, or .docx) and query only needed sections
-$CLI prd import --workspace "$WS" --module rules /path/to/rule-tree-prd.docx
-$CLI prd search --workspace "$WS" --module rules --query "condition tree"
-$CLI prd read --workspace "$WS" --id PRD-000001 --section SEC-001
+green-proof explore open --workspace "$WS" --url http://127.0.0.1:8789/ --session-id demo
+green-proof explore snapshot --workspace "$WS" --session demo
+green-proof explore export --workspace "$WS" --session demo --snapshot 2 --register
+green-proof explore close --workspace "$WS" --session demo
+kill "$SRV_PID"
 
-# 3) Run read-only discovery and register the ControlMap
-$CLI map discover --workspace "$WS" --auth-alias staging-qa \
-  --url https://staging.example.test/rules --max-pages 3 --register
-
-# 4) Seal scenario, approve plan, and execute
-$CLI spec seal --workspace "$WS" /path/to/scenario.json
-$CLI plan create --workspace "$WS" /path/to/sandbox-plan.json
-$CLI plan approve --workspace "$WS" --plan-id PLAN-RULE-SANDBOX-001 --approver qa-lead
-$CLI run exec --workspace "$WS" --plan-id PLAN-RULE-SANDBOX-001 --use-account-auth
-
-# 5) Export standalone .spec.ts (write-capable exports require an approved sandbox_fixed --plan-id; read-only exports may omit it)
-$CLI spec export --workspace "$WS" --scenario-id SCEN-RULE-ADD-001 --map-id map-rules \
-  --plan-id PLAN-RULE-SANDBOX-001 --strict-deterministic \
-  --out /path/to/app/tests/e2e/rule-add.spec.ts
-
-# 6) Generate single-file offline HTML report
-$CLI report generate --workspace "$WS" --embed-images
+# 3) Full write-capable execution and standalone export on a target app
+green-proof auth login --workspace "$WS" --alias staging-qa --url https://staging.example.test/login
+green-proof spec seal --workspace "$WS" /path/to/scenario.json
+green-proof plan create --workspace "$WS" /path/to/sandbox-plan.json
+green-proof plan approve --workspace "$WS" --plan-id PLAN-ID --approver qa-lead
+green-proof run exec --workspace "$WS" --plan-id PLAN-ID --use-account-auth
+green-proof spec export --workspace "$WS" --scenario-id SCEN-ID --map-id MAP-ID \
+  --plan-id PLAN-ID --strict-deterministic --out /path/to/app/tests/e2e/flow.spec.ts
+green-proof report generate --workspace "$WS" --embed-images
 ```
 
 </details>
 
 ## Design trade-offs
 
-**Separate sealed intent from mutable locators.**
-When assertions and selectors live together in one editable `.spec.ts`, an agent repairing a red test can weaken assertions by accident or shortcut. Sealing `Scenario` with SHA-256 in SQLite and keeping locators in `ControlMap` lets the repair validator reject any patch that touches expectations or `product` failures before code ever runs.
+- **Enforce AI guardrails in deterministic code instead of hoping prompts hold.** Splitting sealed intent from mutable locators lets the agent explore and diagnose freely while keeping release gates locked mechanically.
+- **Tier grounding by cost and reliability, then feed debt back to frontend.** Defaulting to zero-model locators, isolating local visual fallback to legacy icons, and tracking testability debt makes suites faster and sturdier over time.
+- **Keep interactive exploration read-only without exposing local browser control ports.** A supervisor owning the browser plus a signed local command queue, optimistic revision locking, idempotent request IDs, and idle auto-shutdown keeps exploration isolated from formal test state.
+- **Separate repeatable sandbox exports from single-use live runs.** Write-capable `.spec.ts` exports require approved repeatable sandbox plans pinned to origin and base path, keeping single-use live approvals inside the ledger-locked runner.
+- **Stay lightweight on Node 22.13+ built-ins.** Skipping native C++ bindings, external Word parsers, and companion browser plugins keeps installation predictable across laptops and CI runners.
 
-**Default to zero-model deterministic runs, and confine Set-of-Mark to legacy controls.**
-Driving every step through a vision model is slow, expensive, and error-prone on repeated sibling rows. Running Tier 1 and Tier 2 deterministically by default, restricting SoM to opt-in unlabelled controls with ancestry and `elementFromPoint` rechecks, and emitting `testability/debt.md` keeps CI fast while giving frontend teams a concrete list of selectors to fix.
+## Scope, security boundaries, and CLI reference
 
-**Limit write-capable `.spec.ts` exports to `sandbox_fixed` plans.**
-An exported `.spec.ts` runs repeatedly in CI without a local SQLite ledger to claim one-shot permissions atomically. Restricting write-capable exports to approved `sandbox_fixed` plans (pinning origin and base path) while keeping single-use `per_run` writes inside `green-proof run exec` prevents accidental replay of one-shot production approvals.
+Targets multi-module Web and H5 apps (rule builders, SaaS consoles, approval flows, operations tools); excludes native apps, mini-programs, and canvas-only games without DOM identity.
 
-**Stick to Node 22 built-ins and three npm runtime packages.**
-Using built-in `node:sqlite` (FTS5) and `node:zlib` removes native C++ compilation (`better-sqlite3`), third-party DOCX libraries, and external CLI dependencies, keeping installation repeatable across CI runners and developer machines.
+<details>
+<summary>Expand security boundaries, 19 CLI command groups, and exit codes</summary>
 
-## Scope and security boundaries
+### Security boundaries and known limitations
+- **Local workspace vs protected CI**: On a developer machine, sealed contracts, ledger checks, and hooks catch agent tampering. For untrusted CI release gating, load sealed specs, approved plans, and the runner from a source isolated from AI write permissions.
+- **Workspace permissions and platforms**: On Linux, macOS, and WSL, store external workspaces on a local private filesystem (such as `~/.green-proof-ws`, not synced or cross-OS mounts).
+- **Auth and side effects**: Session profiles and explore keys stay inside the external workspace and are flagged by sanitization checks if copied into a repo. No raw DB drivers or bulk deletes are included; setup, readback, and cleanup run through allowlisted recipes bound to origin and per-record keys.
+- **Known limitations**: Redirect guards rely on Chromium CDP (Firefox and WebKit non-CDP guards are deferred). In-memory session loading covers cookies, `localStorage`, and `indexedDB`, excluding WebAuthn passkey top-level credentials.
 
-`green-proof` targets multi-module Web and H5 applications (rule builders, SaaS consoles, approval workflows, operations tools). Native mobile apps, mini-programs, and canvas-only games without DOM identity are out of scope.
-
-Boundaries and known limitations:
-- **Local workspace vs protected CI**: On a developer machine, SHA-256 sealing, independent SQLite `digest` verification, and `PreToolUse` hooks catch agent tampering. For untrusted CI release gating, load sealed specs, approved plans, and the runner from a source isolated from AI write permissions.
-- **Auth and side effects**: Session files live strictly inside the external workspace (`0600` mode, symlink-rejected, loaded in memory, caught by `sanitize-check` for `auth/*.json` and `storage-state*.json`). No raw database drivers or bulk delete commands are included; setup, readback, and cleanup run only through allowlisted recipes bound to the approved target `origin`.
-- **Known limitations**: Exported redirect guards rely on Chromium CDP `Fetch` (currently targeting Chromium projects; non-CDP guards for Firefox and WebKit are deferred). In-memory `storageState` validation covers cookies, `localStorage`, and `indexedDB`, does not forward WebAuthn passkey top-level `credentials`, and does not propagate mid-run server-rotated browser session cookies into standalone HTTP recipes.
-
-## CLI and exit codes
-
-All 18 command groups are declared in [contracts/cli.json](contracts/cli.json) and validated against the Draft 2020-12 JSON Schemas under [contracts/](contracts/):
-
+### 19 CLI command groups (declared in [contracts/cli.json](contracts/cli.json))
 - Diagnostics and hooks: `doctor`, `init`, `validate`, `sanitize-check`, `hook`, `install-hooks`
+- Interactive explore and discovery: `explore` (`open`, `snapshot`, `act`, `som`, `export`, `status`, `list`, `close`), `map` (`discover`, `register`, `list`)
 - Auth and PRD index: `auth` (`login`, `import`, `list`, `delete`), `prd` (`import`, `list`, `read`, `search`)
-- Discovery, contracts, and export: `map` (`discover`, `register`, `list`), `spec` (`seal`, `verify-seal`, `list`, `export`), `plan` (`create`, `approve`, `show`)
-- Execution and Set-of-Mark: `som` (`capture`), `run` (`exec`, `reconcile`, `show`)
+- Contracts, plans, and export: `spec` (`seal`, `verify-seal`, `list`, `export`), `plan` (`create`, `approve`, `show`)
+- Execution and visual capture: `som` (`capture`), `run` (`exec`, `reconcile`, `show`)
 - Repair, memory, and delivery: `repair` (`propose`, `verify`, `approve`, `promote`, `list`), `pitfall` (`add`, `query`, `retire`), `select`, `report` (`generate`), `eval` (`run`)
 
-Exit codes: `0` success, `2` invalid arguments, `10` contract or semantic validation failed, `11` policy, tamper, or authorization blocked, `12` execution, integrity, correlation, or cleanup failed, `13` optional capability missing, `14` sanitization violation.
+Exit codes: `0` success · `2` invalid arguments · `10` contract failure · `11` policy/tamper/auth block · `12` execution/correlation/cleanup failure · `13` optional capability missing · `14` sanitization violation.
 
-## Testing and release checks
+### Testing and release checks
 
 ```bash
 npm run typecheck
@@ -338,6 +323,8 @@ npm run test:e2e
 node --no-warnings dist/src/cli.js sanitize-check .
 npm pack --dry-run
 ```
+
+</details>
 
 ## License
 

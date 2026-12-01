@@ -1,0 +1,92 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://green-proof.local/schemas/explore-export.schema.json",
+  "$defs": {
+    "manifest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["session_id", "revision", "files"],
+      "properties": {
+        "session_id": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$"},
+        "revision": {"type": "integer", "minimum": 1, "maximum": 2147483647},
+        "files": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "map.json": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+            "watch-suggestions.json": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+            "debt-candidates.json": {"type": "string", "pattern": "^[a-f0-9]{64}$"}
+          },
+          "required": ["map.json", "watch-suggestions.json", "debt-candidates.json"]
+        }
+      }
+    },
+    "suggestion": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["trust", "source_action", "observations", "status_class", "query_params", "watch"],
+      "properties": {
+        "trust": {"const": "untrusted_draft"},
+        "source_action": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["action", "revision"],
+          "properties": {
+            "action": {"enum": ["select_tab", "expand", "open_panel", "dismiss_panel", "scroll", "click", "filter"]},
+            "revision": {"type": "integer", "minimum": 1, "maximum": 2147483647},
+            "ref": {"type": "string", "pattern": "^e[0-9]+$"}
+          }
+        },
+        "observations": {"type": "integer", "minimum": 1},
+        "status_class": {"const": "2xx"},
+        "query_params": {
+          "type": "array",
+          "maxItems": 4096,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "type"],
+            "properties": {
+              "name": {"type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_-]{0,47}$"},
+              "type": {"enum": ["integer", "boolean", "string"]}
+            }
+          }
+        },
+        "watch": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["watch_id", "method", "url_pattern"],
+          "properties": {
+            "watch_id": {"type": "string", "pattern": "^get-[a-f0-9]{16}$"},
+            "method": {"const": "GET"},
+            "url_pattern": {"type": "string", "pattern": "^\\^.*\\$$"}
+          }
+        }
+      }
+    },
+    "debt": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["control_id", "route", "reason"],
+      "properties": {
+        "control_id": {"type": "string", "minLength": 1},
+        "route": {"type": "string", "minLength": 1},
+        "reason": {"enum": ["no_unique_locator", "missing_accessible_name"]}
+      }
+    }
+  },
+  "oneOf": [
+    {"$ref": "#/$defs/manifest"},
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["manifest.json", "map.json", "watch-suggestions.json", "debt-candidates.json"],
+      "properties": {
+        "manifest.json": {"$ref": "#/$defs/manifest"},
+        "map.json": {"$ref": "control-map.schema.json"},
+        "watch-suggestions.json": {"type": "array", "maxItems": 4096, "items": {"$ref": "#/$defs/suggestion"}},
+        "debt-candidates.json": {"type": "array", "maxItems": 4096, "items": {"$ref": "#/$defs/debt"}}
+      }
+    }
+  ]
+}
