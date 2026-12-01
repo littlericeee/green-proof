@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import {
   closeSync,
   existsSync,
+  fchmodSync,
   fsyncSync,
   lstatSync,
   mkdirSync,
@@ -16,6 +17,7 @@ import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import {
   canonicalJson,
   computeControlMapDigest,
+  computeScenarioDigest,
   resolveContractsDir,
   sha256Hex,
   validateContract,
@@ -34,11 +36,18 @@ import type {
   TestabilityDebtLedgerEntry,
   WriteIntentRecord
 } from "../types.js";
-import { ContractError, PolicyError } from "../types.js";
+import {
+  ContractError, PolicyError, PRD_REFERENCE, type ImportPrdOptions, type PrdDocumentSummary, type PrdReadResult,
+  type PrdSearchHit, type PrdSearchResult, type PrdSectionOutline, type ReadPrdOptions, type SearchPrdOptions
+} from "../types.js";
 import { canPromoteRepairProposal, validateAndApplyLocatorRepair, verifyRepairEvidence } from "../policy/verifier.js";
+import { parsePrdSource, validatePrdModuleId } from "../prd/store.js";
+import { validateWorkspaceId } from "./identifiers.js";
 
-const directories = ["specs", "maps", "plans", "runs", "bugs", "repairs", "reports", "testability"] as const;
+const directories = ["specs", "maps", "plans", "runs", "bugs", "repairs", "reports", "testability", "auth", "prd"] as const;
 type LedgerWriteIntent = WriteIntentRecord & { run_id: string };
+const prdDocColumns = "prd_id, module_id, title, source_format, source_name, sha256, section_count, total_chars, stored_rel_path, imported_at";
+const outlineColumns = "section_id, ordinal, heading, level, line_start, line_end, char_count";
 
 export interface PitfallQueryOptions {
   route?: string;
@@ -59,6 +68,7 @@ export function atomicWriteText(targetPath: string, content: string): void {
   try {
     try {
       writeFileSync(fd, content, "utf8");
+      if (process.platform !== "win32") fchmodSync(fd, 0o600);
       fsyncSync(fd);
     } finally {
       closeSync(fd);
@@ -141,6 +151,8 @@ function mergeIntent(previous: WriteIntentRecord | undefined, next: WriteIntentR
   return !previousReconciled && nextReconciled ? next : previous;
 }
 
+type RunAuthMeta = { authMode: "none" | "account_alias" | "external_storage_state"; authAlias?: string };
+
 export class WorkspaceLedger {
   readonly workspacePath: string;
   private readonly db: DatabaseSync;
@@ -165,7 +177,8 @@ export class WorkspaceLedger {
         CREATE TABLE IF NOT EXISTS run_plans (id TEXT PRIMARY KEY, json TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, json TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS plan_snapshots (
-          run_id TEXT PRIMARY KEY, plan_id TEXT NOT NULL, digest TEXT NOT NULL, json TEXT NOT NULL
+          run_id TEXT PRIMARY KEY, plan_id TEXT NOT NULL, digest TEXT NOT NULL, json TEXT NOT NULL,
+          auth_mode TEXT, auth_alias TEXT
         );
         CREATE TABLE IF NOT EXISTS claimed_plans (plan_id TEXT PRIMARY KEY, run_id TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS write_intents (
@@ -183,7 +196,26 @@ export class WorkspaceLedger {
           pitfall_id UNINDEXED, route, failure_signature, symptom, root_cause, guard_rule, tokenize='unicode61'
         );
         CREATE TABLE IF NOT EXISTS pending_artifacts (path TEXT PRIMARY KEY, content TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS prd_docs (
+          prd_id TEXT PRIMARY KEY, module_id TEXT NOT NULL, title TEXT NOT NULL, source_format TEXT NOT NULL,
+          source_name TEXT NOT NULL, sha256 TEXT NOT NULL, section_count INTEGER NOT NULL, total_chars INTEGER NOT NULL,
+          stored_rel_path TEXT NOT NULL, imported_at TEXT NOT NULL, meta_json TEXT NOT NULL, UNIQUE(module_id, sha256)
+        );
+        CREATE TABLE IF NOT EXISTS prd_sections (
+          prd_id TEXT NOT NULL, section_id TEXT NOT NULL, ordinal INTEGER NOT NULL, heading TEXT NOT NULL,
+          level INTEGER NOT NULL, line_start INTEGER NOT NULL, line_end INTEGER NOT NULL, char_count INTEGER NOT NULL,
+          content TEXT NOT NULL, PRIMARY KEY(prd_id, section_id), UNIQUE(prd_id, ordinal)
+        );
+        CREATE VIRTUAL TABLE IF NOT EXISTS prd_sections_fts USING fts5(
+          prd_id UNINDEXED, module_id UNINDEXED, section_id UNINDEXED, heading, content, tokenize='unicode61'
+        );
       `));
+      this.transaction(() => {
+        const columns = this.db.prepare("PRAGMA table_info(plan_snapshots)").all().map(column => column.name);
+        for (const name of ["auth_mode", "auth_alias"]) {
+          if (!columns.includes(name)) this.db.exec(`ALTER TABLE plan_snapshots ADD COLUMN ${name} TEXT`);
+        }
+      });
       this.flushArtifacts();
     } catch (error) {
       this.db.close();
@@ -193,12 +225,25 @@ export class WorkspaceLedger {
 
   private managedPath(...segments: string[]): string {
     let current = this.workspacePath;
+    if (realpathSync(current) !== current) throw new PolicyError("Managed workspace path changed to a symlink");
     for (const segment of segments) {
       assertPathSegment(segment);
       current = join(current, segment);
       rejectSymlink(current);
     }
     return current;
+  }
+
+  resolveAuthDirectory(): string {
+    return this.managedPath("auth");
+  }
+
+  resolveAuthPath(alias: string): string {
+    return this.managedPath("auth", `${validateWorkspaceId(alias, "auth alias")}.json`);
+  }
+
+  resolvePrdFilePath(moduleId: string, prdId: string): string {
+    return this.managedPath("prd", validateWorkspaceId(moduleId, "PRD module ID"), `${validateWorkspaceId(prdId, "PRD ID")}.md`);
   }
 
   private transaction<T>(operation: () => T): T {
@@ -229,10 +274,14 @@ export class WorkspaceLedger {
   }
 
   private queueArtifact(path: string, data: unknown): void {
+    this.queueArtifactText(path, jsonArtifact(data));
+  }
+
+  private queueArtifactText(path: string, content: string): void {
     this.db.prepare(`
       INSERT INTO pending_artifacts (path, content) VALUES (?, ?)
       ON CONFLICT (path) DO UPDATE SET content = excluded.content
-    `).run(path, jsonArtifact(data));
+    `).run(path, content);
   }
 
   // SQLite commits the records and the projection work together. Reopening the ledger
@@ -287,6 +336,23 @@ export class WorkspaceLedger {
     return this.getJson("SELECT json FROM sealed_scenarios WHERE id = ? AND version = ?", scenarioId, version);
   }
 
+  private versionedRow(table: "sealed_scenarios" | "control_maps", id: string, version?: number) {
+    const row = this.db.prepare(`SELECT version, digest, json FROM ${table} WHERE id = ?
+      AND (? IS NULL OR version = ?) ORDER BY version DESC LIMIT 1`).get(id, version ?? null, version ?? null);
+    if (!row) return undefined;
+    try { return { version: row.version, digest: row.digest, data: JSON.parse(row.json as string) }; }
+    catch { throw new PolicyError("TAMPERED_SPEC: invalid versioned JSON"); }
+  }
+
+  getVerifiedSealedScenario(id: string, version?: number): ScenarioContract | undefined {
+    const row = this.versionedRow("sealed_scenarios", id, version);
+    if (!row) return undefined;
+    const s: ScenarioContract = row.data;
+    if (s?.scenario_id !== id || s.version !== row.version || s.sealed?.scenario_sha256 !== row.digest ||
+        computeScenarioDigest(s) !== row.digest) throw new PolicyError("TAMPERED_SPEC: sealed scenario ledger mismatch");
+    return s;
+  }
+
   listSealedScenarios(): ScenarioContract[] {
     return this.allJson("SELECT json FROM sealed_scenarios ORDER BY id, version");
   }
@@ -303,6 +369,16 @@ export class WorkspaceLedger {
     return this.getJson("SELECT json FROM control_maps WHERE id = ? AND version = ?", mapId, version);
   }
 
+  getVerifiedControlMap(id: string, version?: number): ControlMapContract | undefined {
+    const row = this.versionedRow("control_maps", id, version);
+    if (!row) return undefined;
+    const m: ControlMapContract = row.data;
+    if (m?.map_id !== id || m.version !== row.version || computeControlMapDigest(m) !== row.digest) {
+      throw new PolicyError("TAMPERED_SPEC: control map ledger mismatch");
+    }
+    return m;
+  }
+
   listControlMaps(): ControlMapContract[] {
     return this.allJson("SELECT json FROM control_maps ORDER BY id, version");
   }
@@ -317,8 +393,14 @@ export class WorkspaceLedger {
   }
 
   getPlanSnapshot(run: RunRecordContract): RunPlanContract | undefined {
-    return this.getJson("SELECT json FROM plan_snapshots WHERE run_id = ? AND plan_id = ? AND digest = ?",
-      run.run_id, run.plan_id, run.plan_sha256);
+    return this.getRunSnapshot(run)?.plan;
+  }
+
+  getRunSnapshot(run: RunRecordContract) {
+    const row = this.db.prepare("SELECT json, auth_mode, auth_alias FROM plan_snapshots WHERE run_id = ? AND plan_id = ? AND digest = ?")
+      .get(run.run_id, run.plan_id, run.plan_sha256);
+    if (!row) return undefined;
+    return { plan: JSON.parse(row.json as string) as RunPlanContract, authMode: row.auth_mode, authAlias: row.auth_alias };
   }
 
   private newEvidencePath(directory: string, runId: string): string {
@@ -339,7 +421,7 @@ export class WorkspaceLedger {
     return evidence;
   }
 
-  beginRun(record: RunRecordContract, plan: RunPlanContract): string {
+  beginRun(record: RunRecordContract, plan: RunPlanContract, authMeta: RunAuthMeta = { authMode: "none" }): string {
     validateForStorage("run-record", record);
     const evidence = this.transaction(() => {
       if (this.listUnreconciledWriteIntents().length) throw new PolicyError("Unreconciled write intents block new runs");
@@ -357,8 +439,9 @@ export class WorkspaceLedger {
           .run(plan.plan_id, record.run_id);
         if (!claim.changes) throw new PolicyError("Per-run plan already claimed");
       }
-      this.db.prepare("INSERT INTO plan_snapshots (run_id, plan_id, digest, json) VALUES (?, ?, ?, ?)")
-        .run(record.run_id, plan.plan_id, record.plan_sha256, JSON.stringify(plan));
+      this.db.prepare("INSERT INTO plan_snapshots (run_id, plan_id, digest, json, auth_mode, auth_alias) VALUES (?, ?, ?, ?, ?, ?)")
+        .run(record.run_id, plan.plan_id, record.plan_sha256, JSON.stringify(plan), authMeta.authMode,
+          authMeta.authMode === "account_alias" ? authMeta.authAlias ?? plan.account_alias : null);
       this.storeRun(record);
       mkdirSync(dirname(directory), { recursive: true });
       if (realpathSync(dirname(directory)) !== dirname(directory)) throw new PolicyError("Evidence directory changed");
@@ -488,8 +571,8 @@ export class WorkspaceLedger {
     const validation = validateContract("repair-proposal", proposal);
     if (!validation.valid) throw new PolicyError(validation.errors.join("; "));
     const sourceRun = this.getRunRecord(proposal.source_run_id);
-    const scenario = this.getSealedScenario(proposal.scenario_id, proposal.scenario_version);
-    const controlMap = this.getControlMap(proposal.map_id, proposal.base_map_version);
+    const scenario = this.getVerifiedSealedScenario(proposal.scenario_id, proposal.scenario_version);
+    const controlMap = this.getVerifiedControlMap(proposal.map_id, proposal.base_map_version);
     if (!sourceRun || !scenario || !controlMap) throw new PolicyError("Missing repair source run, scenario or map");
     const result = validateAndApplyLocatorRepair({ sourceRun, scenario, controlMap, proposal });
     if (!result.allowed) throw new PolicyError(result.reasons.join("; "));
@@ -650,6 +733,99 @@ export class WorkspaceLedger {
       validateForStorage("pitfall", retired);
       this.storePitfall(retired);
     });
+  }
+
+  importPrdDocument(options: ImportPrdOptions): PrdDocumentSummary & { deduplicated: boolean } {
+    const { moduleId } = options;
+    const source = parsePrdSource(options);
+    const result = this.transaction(() => {
+      const existing = this.db.prepare("SELECT prd_id FROM prd_docs WHERE module_id = ? AND sha256 = ?")
+        .get(moduleId, source.sha256);
+      const last = existing ? undefined : this.db.prepare("SELECT prd_id FROM prd_docs ORDER BY rowid DESC LIMIT 1").get();
+      const next = last ? Number(String(last.prd_id).slice(4)) + 1 : 1;
+      const id = existing ? String(existing.prd_id) : `PRD-${String(next).padStart(6, "0")}`;
+      this.resolvePrdFilePath(moduleId, id);
+      const relPath = `prd/${moduleId}/${id}.md`;
+      if (!existing) {
+        this.db.prepare(`INSERT INTO prd_docs (${prdDocColumns}, meta_json)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '{}')`).run(
+          id, moduleId, source.title, source.source_format, source.source_name, source.sha256, source.sections.length,
+          source.markdown.length, relPath, new Date().toISOString()
+        );
+        const insert = this.db.prepare(`INSERT INTO prd_sections (prd_id, ${outlineColumns}, content)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+        const index = this.db.prepare("INSERT INTO prd_sections_fts (prd_id, module_id, section_id, heading, content) VALUES (?, ?, ?, ?, ?)");
+        for (const s of source.sections) {
+          insert.run(id, s.section_id, s.ordinal, s.heading, s.level, s.line_start, s.line_end, s.char_count, s.content);
+          index.run(id, moduleId, s.section_id, tokenizeChinese(s.heading), tokenizeChinese(s.content));
+        }
+        this.queueArtifactText(relPath, source.markdown);
+      }
+      return { id, relPath, deduplicated: Boolean(existing) };
+    });
+    this.flushArtifacts(result.relPath);
+    return { ...this.prdSummary(result.id), deduplicated: result.deduplicated };
+  }
+
+  private prdOutline(prdId: string): PrdSectionOutline[] {
+    return this.db.prepare(`SELECT ${outlineColumns} FROM prd_sections WHERE prd_id = ? ORDER BY ordinal`)
+      .all(prdId) as unknown as PrdSectionOutline[];
+  }
+
+  private prdSummary(id: string): PrdDocumentSummary {
+    const row = this.db.prepare(`SELECT ${prdDocColumns} FROM prd_docs WHERE prd_id = ?`).get(id);
+    if (!row) throw new ContractError("PRD document not found");
+    return { ...row as unknown as Omit<PrdDocumentSummary, "outline">, outline: this.prdOutline(id) };
+  }
+
+  listPrdDocuments(moduleId?: string): PrdDocumentSummary[] {
+    const filter = moduleId === undefined ? [] : [validatePrdModuleId(moduleId)];
+    const rows = this.db.prepare(`SELECT ${prdDocColumns} FROM prd_docs ${filter.length ? "WHERE module_id = ?" : ""} ORDER BY rowid`)
+      .all(...filter) as unknown as Array<Omit<PrdDocumentSummary, "outline">>;
+    return rows.map(row => ({ ...row, outline: this.prdOutline(row.prd_id) }));
+  }
+
+  readPrdDocument({ prdId, section, maxChars = 4000 }: ReadPrdOptions): PrdReadResult {
+    if (!Number.isSafeInteger(maxChars) || maxChars < 100 || maxChars > 50000) {
+      throw new ContractError("PRD maxChars must be an integer from 100 to 50000");
+    }
+    const doc = this.prdSummary(validateWorkspaceId(prdId, "PRD ID"));
+    this.resolvePrdFilePath(doc.module_id, prdId);
+    let selected: PrdSectionOutline | undefined;
+    if (section !== undefined) {
+      const key = section.trim().toLowerCase();
+      selected = doc.outline.find(s => s.section_id.toLowerCase() === key) ??
+        (key ? doc.outline.find(s => s.heading.toLowerCase().includes(key)) : undefined);
+      if (!selected) throw new ContractError(`Unknown PRD section. Available: ${doc.outline.map(s => s.section_id).join(", ")}`);
+    }
+    const read = this.db.prepare("SELECT substr(content, 1, ?) AS part FROM prd_sections WHERE prd_id = ? AND section_id = ?");
+    let excerpt = "";
+    for (const entry of selected ? [selected] : doc.outline) {
+      if (!selected && entry.ordinal > 1) excerpt += "\n";
+      const remaining = maxChars - excerpt.length;
+      if (remaining <= 0) break;
+      const row = read.get(remaining, prdId, entry.section_id)!;
+      excerpt += String(row.part).slice(0, remaining);
+      if (excerpt.length === maxChars) break;
+    }
+    return { ...PRD_REFERENCE, ...doc, ...(selected && { section: selected }), excerpt,
+      truncated: excerpt.length < (selected?.char_count ?? doc.total_chars) };
+  }
+
+  searchPrdSections({ query, moduleId, limit = 10 }: SearchPrdOptions): PrdSearchResult {
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 50) throw new ContractError("PRD limit must be an integer from 1 to 50");
+    if (typeof query !== "string" || !query.trim()) throw new ContractError("A PRD search query is required");
+    const match = literalFtsQuery(query);
+    const module = moduleId === undefined ? [] : [validatePrdModuleId(moduleId)];
+    const hits = match ? this.db.prepare(`
+      SELECT d.prd_id, d.module_id, d.title, s.section_id, s.heading, s.line_start, s.line_end,
+        substr(s.content, max(1, instr(lower(s.content), lower(?)) - 60), 240) AS excerpt
+      FROM prd_sections_fts f JOIN prd_docs d ON d.prd_id = f.prd_id
+        JOIN prd_sections s ON s.prd_id = f.prd_id AND s.section_id = f.section_id
+      WHERE prd_sections_fts MATCH ? ${module.length ? "AND d.module_id = ?" : ""}
+      ORDER BY bm25(prd_sections_fts), d.prd_id, s.ordinal LIMIT ?`)
+      .all(query.trim().split(/\s+/u)[0]!, match, ...module, limit) as unknown as PrdSearchHit[] : [];
+    return { ...PRD_REFERENCE, query, count: hits.length, hits: hits.map(hit => ({ ...hit, excerpt: hit.excerpt.slice(0, 240) })) };
   }
 
   refreshWorkspaceSummary(): void {

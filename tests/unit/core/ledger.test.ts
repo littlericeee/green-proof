@@ -11,7 +11,7 @@ import { atomicWriteJson, atomicWriteText, WorkspaceLedger } from "../../../src/
 import type { TestabilityDebtItem } from "../../../src/types.js";
 import { controlMap, fixtureTime, pitfall, repairProposal, runPlan, runRecord, scenarioDraft, sealedScenario, writeIntent } from "./fixtures.js";
 
-const workspaceDirectories = ["specs", "maps", "plans", "runs", "bugs", "repairs", "reports", "testability"];
+const workspaceDirectories = ["specs", "maps", "plans", "runs", "bugs", "repairs", "reports", "testability", "auth", "prd"];
 
 function testWorkspace(t: TestContext) {
   const root = mkdtempSync(join(tmpdir(), "green-proof-core-"));
@@ -55,6 +55,22 @@ function readJson(path: string): unknown {
   return JSON.parse(readFileSync(path, "utf8"));
 }
 
+test("opening a pre-auth workspace preserves old plan snapshots and adds nullable provenance once", t => {
+  const ws = testWorkspace(t);
+  const db = new DatabaseSync(join(ws.root, "state.sqlite"));
+  const record = runRecord();
+  const plan = runPlan();
+  try {
+    db.exec("CREATE TABLE plan_snapshots (run_id TEXT PRIMARY KEY, plan_id TEXT NOT NULL, digest TEXT NOT NULL, json TEXT NOT NULL)");
+    db.prepare("INSERT INTO plan_snapshots VALUES (?, ?, ?, ?)").run(record.run_id, record.plan_id, record.plan_sha256, JSON.stringify(plan));
+  } finally { db.close(); }
+  for (let i = 0; i < 2; i++) {
+    const ledger = ws.open();
+    assert.deepEqual(ledger.getRunSnapshot(record), { plan, authMode: null, authAlias: null });
+    ws.close(ledger);
+  }
+});
+
 test("atomic text and JSON writers create parents and replace artifacts in place", (t) => {
   const workspace = testWorkspace(t);
   const artifact = workspace.file("reports", "summary.json");
@@ -76,11 +92,13 @@ test("ledger initializes the external workspace with WAL and the required FTS5 t
     assert.equal(sqlite.prepare("PRAGMA journal_mode").get()?.journal_mode, "wal");
     const tables = sqlite.prepare("SELECT name, sql FROM sqlite_master WHERE type = 'table'").all();
     for (const name of ["sealed_scenarios", "control_maps", "run_plans", "runs", "write_intents",
-      "repair_proposals", "bugs", "testability_debt", "pitfalls"]) {
+      "repair_proposals", "bugs", "testability_debt", "pitfalls", "prd_docs", "prd_sections"]) {
       assert.ok(tables.some((row) => row.name === name), name);
     }
-    const fts = tables.find((row) => row.name === "pitfalls_fts");
-    assert.match(String(fts?.sql), /CREATE VIRTUAL TABLE.*USING fts5/i);
+    for (const name of ["pitfalls_fts", "prd_sections_fts"]) {
+      const fts = tables.find(row => row.name === name);
+      assert.match(String(fts?.sql), /CREATE VIRTUAL TABLE.*USING fts5/i);
+    }
   } finally {
     sqlite.close();
   }

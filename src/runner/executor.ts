@@ -1,7 +1,10 @@
+import { installOriginGuard } from "./origin-guard.js";
+import { buildLocatorFromSpec } from "./locator.js";
 import fs from "node:fs";
 import path from "node:path";
 import { chromium, type Browser, type BrowserContext, type Locator, type Page, type Request, type Response } from "@playwright/test";
 import { PolicyError } from "../types.js";
+import { resolveRunAuth, type RunAuthOptions } from "../auth/store.js";
 import {
   canonicalJson,
   computeControlMapDigest,
@@ -18,7 +21,6 @@ import type {
   CapturedNetworkEvent,
   ControlBinding,
   ControlMapContract,
-  LocatorSpec,
   NetworkWatchSpec,
   RunPlanContract,
   RunRecordContract,
@@ -43,11 +45,12 @@ import {
   type SomResolverFn
 } from "./som.js";
 
-export interface ExecutePlanOptions {
+export interface ExecutePlanOptions extends RunAuthOptions {
   ledger: WorkspaceLedger;
   plan: RunPlanContract;
   scenario: ScenarioContract;
   controlMap: ControlMapContract;
+  proposalId?: string;
   runId: string;
   attemptId?: string;
   headless?: boolean;
@@ -55,24 +58,6 @@ export interface ExecutePlanOptions {
   customRecipes?: Record<string, RecipeHandler>;
   simulateCrashAfterSubmit?: boolean;
   browser?: Browser;
-}
-
-function buildLocatorFromSpec(root: Page | Locator, spec: LocatorSpec): Locator {
-  switch (spec.strategy) {
-    case "testid":
-      return root.getByTestId(spec.value!);
-    case "role":
-      return root.getByRole(spec.role as Parameters<Page["getByRole"]>[0], {
-        ...(spec.name ? { name: spec.name } : {}),
-        ...(spec.exact !== undefined ? { exact: spec.exact } : {})
-      });
-    case "label":
-      return root.getByLabel(spec.value!, { exact: spec.exact ?? false });
-    case "text":
-      return root.getByText(spec.value!, { exact: spec.exact ?? false });
-    case "scoped_css":
-      return root.locator(spec.value!);
-  }
 }
 
 function resolveScopeRoot(page: Page, control: ControlBinding, map: ControlMapContract, nodeId?: string): Page | Locator {
@@ -120,76 +105,6 @@ function compareExpected(comparator: AssertionSpec["comparator"], expected: unkn
   }
 }
 
-function isWriteAllowed(method: string, urlPath: string, allowedWrites: string[]): boolean {
-  const sig = `${method.toUpperCase()} ${urlPath}`;
-  return allowedWrites.some((pattern) => {
-    const parts = pattern.trim().split(/\s+/);
-    if (parts.length === 2) {
-      const [m, regexStr] = parts;
-      if (m!.toUpperCase() !== method.toUpperCase()) return false;
-      return new RegExp(regexStr!).test(urlPath);
-    }
-    return new RegExp(pattern).test(sig);
-  });
-}
-
-async function installOriginGuard(context: BrowserContext, page: Page, plan: RunPlanContract, unauthorizedWrites: string[]) {
-  const targetOrigin = new URL(plan.target.base_url).origin;
-  // Playwright routes only the first request in a redirect chain. Inspect
-  // redirect responses before Chromium issues the next request.
-  const protectedPages = new Map<Page, Promise<void>>();
-  const guardRedirects = (target: Page): Promise<void> => {
-    const existing = protectedPages.get(target);
-    if (existing) return existing;
-    const installed = (async () => {
-      const session = await context.newCDPSession(target);
-      session.on("Fetch.requestPaused", event => {
-        const status = event.responseStatusCode ?? 0;
-        const location = event.responseHeaders?.find(h => h.name.toLowerCase() === "location")?.value;
-        let blocked = false;
-        if (location && [301, 302, 303, 307, 308].includes(status)) {
-          const next = URL.parse(location, event.request.url);
-          const method = event.request.method;
-          const write = !["GET", "HEAD", "OPTIONS"].includes(method);
-          const preservesWrite = write && status !== 303 && !(method === "POST" && [301, 302].includes(status));
-          blocked = !next || ((event.resourceType === "Document" || preservesWrite) && next.origin !== targetOrigin)
-            || (preservesWrite && !isWriteAllowed(method, next.pathname, plan.allowed_writes));
-          if (blocked) unauthorizedWrites.push(`Blocked redirect: ${method} ${location}`);
-        }
-        const { requestId } = event;
-        const action = blocked ? session.send("Fetch.failRequest", { requestId, errorReason: "BlockedByClient" }) :
-          session.send("Fetch.continueResponse", { requestId });
-        void action.catch(() => { /* The context may already have closed. */ });
-      });
-      await session.send("Fetch.enable", { patterns: [{ requestStage: "Response" }] });
-    })();
-    protectedPages.set(target, installed);
-    return installed;
-  };
-  await guardRedirects(page);
-  // Route guard for unauthorized writes
-  await context.route("**/*", async (route) => {
-    const req = route.request();
-    const method = req.method().toUpperCase();
-    const url = new URL(req.url());
-    const write = !["GET", "HEAD", "OPTIONS"].includes(method);
-    if ((write && (url.origin !== targetOrigin || !isWriteAllowed(method, url.pathname, plan.allowed_writes)))
-        || (req.isNavigationRequest() && url.origin !== targetOrigin)) {
-      unauthorizedWrites.push(`${method} ${url.origin}${url.pathname}`);
-      await route.abort("blockedbyclient");
-      return;
-    }
-    if (write || req.isNavigationRequest()) {
-      try { await guardRedirects(req.frame().page()); }
-      catch {
-        unauthorizedWrites.push(`Cannot establish origin guard for ${method} ${url.pathname}`);
-        await route.abort("blockedbyclient");
-        return;
-      }
-    }
-    await route.continue();
-  });
-}
 
 function matchesWatch(response: Response, watch: NetworkWatchSpec, origin: string): boolean {
   const url = new URL(response.url());
@@ -203,7 +118,7 @@ async function extractWatchedFields(response: Response, paths: Record<string, st
     const body = await Promise.race([
       response.json().catch(() => undefined),
       new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new Error("Timed out reading watched response body")), Math.max(1, deadline - Date.now()));
+        timer = setTimeout(() => reject(new Error("Timed out reading watched response body")), Math.max(1, deadline - performance.now()));
       })
     ]);
     const fields: Record<string, unknown> = Object.create(null);
@@ -227,6 +142,7 @@ export async function executeApprovedPlan(options: ExecutePlanOptions): Promise<
   } = options;
 
   const { plan, scenario, controlMap } = structuredClone({ plan: options.plan, scenario: options.scenario, controlMap: options.controlMap });
+  const storageState = resolveRunAuth(ledger, plan, options);
   const startedAt = new Date().toISOString();
   const unresolved = ledger.listUnreconciledWriteIntents();
 
@@ -269,10 +185,18 @@ export async function executeApprovedPlan(options: ExecutePlanOptions): Promise<
     preflightErrors.push("ControlMap digest does not match approved RunPlan");
   }
 
-  const sealedInLedger = scenarioValidation.valid ? ledger.getSealedScenario(scenario.scenario_id, scenario.version) : undefined;
+  const sealedInLedger = scenarioValidation.valid ? ledger.getVerifiedSealedScenario(scenario.scenario_id, scenario.version) : undefined;
   if (!scenario.sealed || !sealedInLedger?.sealed || sealedInLedger.sealed.scenario_sha256 !== scenarioDigest ||
       computeScenarioDigest(sealedInLedger) !== scenarioDigest) {
     preflightErrors.push("TAMPERED_SPEC: Scenario digest disagrees with sealed ledger baseline");
+  }
+  const proposal = options.proposalId === undefined ? undefined : ledger.getRepairProposal(options.proposalId);
+  if (options.proposalId !== undefined && (!proposal || proposal.scenario_sha256 !== scenarioDigest)) {
+    throw new PolicyError("Missing or mismatched repair proposal");
+  }
+  const admittedMap = proposal ? ledger.repairCandidate(proposal) : ledger.getVerifiedControlMap(controlMap.map_id, controlMap.version);
+  if (!admittedMap || computeControlMapDigest(admittedMap) !== mapDigest) {
+    preflightErrors.push("ControlMap digest disagrees with ledger baseline or repair candidate");
   }
 
   if (plan.authorization.expires_at && Date.parse(plan.authorization.expires_at) <= Date.now()) {
@@ -301,13 +225,17 @@ export async function executeApprovedPlan(options: ExecutePlanOptions): Promise<
   let evidenceDir: string;
   try {
     if (preflightErrors.length) throw new PolicyError(preflightErrors.join(" | "));
-    evidenceDir = ledger.beginRun(initial, plan);
+    evidenceDir = ledger.beginRun(initial, plan, options.authAlias !== undefined
+      ? { authMode: "account_alias", authAlias: options.authAlias }
+      : { authMode: storageState ? "external_storage_state" : "none" });
   } catch (err) {
     if (!(err instanceof PolicyError)) throw err;
     return { ...initial, phase: "finalized", finished_at: new Date().toISOString(), overall_verdict: "BLOCKED",
       stop_reason: err.message, triage: { category: "unknown", summary: err.message } };
   }
   const targetOrigin = new URL(plan.target.base_url).origin;
+  const recipeContext = { baseUrl: plan.target.base_url, runMarker: plan.run_marker, plan, vars: runtimeVars,
+    authCookies: storageState?.cookies };
 
   // Phase: setup preconditions
   let preflightFailure: string | undefined;
@@ -316,7 +244,7 @@ export async function executeApprovedPlan(options: ExecutePlanOptions): Promise<
     for (const pre of scenario.preconditions) {
       const out = await runRegisteredRecipe(
         pre.recipe_id,
-        { baseUrl: plan.target.base_url, runMarker: plan.run_marker, plan, vars: runtimeVars },
+        recipeContext,
         pre.params,
         customRecipes
       );
@@ -347,11 +275,23 @@ export async function executeApprovedPlan(options: ExecutePlanOptions): Promise<
       browser ??= await chromium.launch({ headless });
       context = await browser.newContext({
         viewport: { width: 1280, height: 800 },
-        serviceWorkers: "block"
+        serviceWorkers: "block",
+        storageState
+      }).catch(error => {
+        if (storageState) throw new Error("Could not initialize browser context with storageState");
+        throw error;
       });
+      if (plan.authorization.scope_mode === "readonly_session" ||
+          (plan.allowed_writes.length === 0 && !scenario.sut_steps.some(step => step.is_write_action))) {
+        await context.routeWebSocket("**/*", socket => {
+          const url = new URL(socket.url());
+          unauthorizedWrites.push("WS " + url.origin + url.pathname);
+          socket.close();
+        });
+      }
       const page = await context.newPage();
 
-      await installOriginGuard(context, page, plan, unauthorizedWrites);
+      await installOriginGuard(context, page, targetOrigin, plan.allowed_writes, unauthorizedWrites);
       page.on("console", (msg) => {
         if (msg.type() === "error") consoleErrors.push(msg.text());
       });
@@ -395,7 +335,7 @@ export async function executeApprovedPlan(options: ExecutePlanOptions): Promise<
       const controlById = new Map(controlMap.controls.map((c) => [c.control_id, c]));
 
       for (const step of scenario.sut_steps) {
-        const stepStart = Date.now();
+        const stepStart = performance.now();
         const capture: StepCapture = { events: [], parses: [], step, deadline: stepStart + (step.timeout_ms ?? 8000) };
         active = capture;
 
@@ -442,7 +382,7 @@ export async function executeApprovedPlan(options: ExecutePlanOptions): Promise<
           stepRecord.record.status = "FAIL";
           stepRecord.record.error = capture.error;
         }
-        stepRecord.record.duration_ms = Date.now() - stepStart;
+        stepRecord.record.duration_ms = Math.round(performance.now() - stepStart);
         if (capture.events.length) stepRecord.record.network_events = capture.events;
         for (const event of capture.events) {
           Object.assign(sameFlowVars, event.extracted_vars);
@@ -527,7 +467,7 @@ export async function executeApprovedPlan(options: ExecutePlanOptions): Promise<
         requireRecipeKind(a.probe_recipe!, "readonly_probe", customRecipes);
         const probeOut = await runRegisteredRecipe(
           a.probe_recipe!,
-          { baseUrl: plan.target.base_url, runMarker: plan.run_marker, plan, vars: runtimeVars, sameFlowKey: sameFlowVal },
+          { ...recipeContext, sameFlowKey: sameFlowVal, sameFlowVarName: a.same_flow_var },
           a.probe_params ?? {},
           customRecipes
         );
@@ -588,7 +528,7 @@ export async function executeApprovedPlan(options: ExecutePlanOptions): Promise<
         requireRecipeKind(scenario.cleanup.recipe_id, "cleanup", customRecipes);
         const out = await runRegisteredRecipe(
           scenario.cleanup.recipe_id,
-          { baseUrl: plan.target.base_url, runMarker: plan.run_marker, plan, vars: runtimeVars },
+          recipeContext,
           { ...scenario.cleanup.params, ruleId: cleanupKey },
           customRecipes
         );
@@ -679,8 +619,8 @@ async function executeSingleStep(params: {
     watches,
     capturedWatchEvents
   } = params;
-  const deadline = Date.now() + (step.timeout_ms ?? 8000);
-  const remaining = () => Math.max(1, deadline - Date.now());
+  const deadline = performance.now() + (step.timeout_ms ?? 8000);
+  const remaining = () => Math.max(1, Math.ceil(deadline - performance.now()));
   let modelCalls = 0;
 
   const baseRecord: StepExecutionRecord = {
@@ -1028,7 +968,8 @@ function evaluateNetworkAssertion(
  * Reconciles unreconciled crash write intents using an approved read-only probe
  * BEFORE any retry or cleanup is allowed.
  */
-export async function reconcileRunWriteIntents(params: {
+export async function reconcileRunWriteIntents(params: RunAuthOptions & {
+  useAccountAuth?: boolean;
   ledger: WorkspaceLedger;
   runId: string;
   probeRecipeId: string;
@@ -1042,12 +983,21 @@ export async function reconcileRunWriteIntents(params: {
 }> {
   const run = params.ledger.getRunRecord(params.runId);
   if (!run) throw new Error(`Run not found: ${params.runId}`);
-  const plan = params.ledger.getPlanSnapshot(run);
+  const snapshot = params.ledger.getRunSnapshot(run);
+  const plan = snapshot?.plan;
   if (!plan || plan.plan_id !== run.plan_id || computeRunPlanDigest(plan) !== run.plan_sha256
       || (plan.plan_sha256 !== undefined && plan.plan_sha256 !== run.plan_sha256)) {
     throw new PolicyError("Missing or mismatched immutable run plan snapshot");
   }
   const { ledger, runId, probeRecipeId, cleanupRecipeId, customRecipes } = params;
+  const authAlias = params.authAlias ?? (params.useAccountAuth ? plan.account_alias : undefined);
+  const auth = resolveRunAuth(ledger, plan, { ...params, authAlias });
+  if ((snapshot.authMode === "account_alias" || snapshot.authMode === "external_storage_state") && !auth) {
+    throw new PolicyError("Authenticated run requires matching auth credentials for reconciliation; pass --use-account-auth or --auth-alias");
+  }
+  if (snapshot.authMode === "account_alias" && snapshot.authAlias !== null && authAlias !== snapshot.authAlias) {
+    throw new PolicyError("Reconciliation requires the original run's auth alias");
+  }
   requireRecipeKind(probeRecipeId, "readonly_probe", customRecipes);
   if (cleanupRecipeId) {
     requireRecipeKind(cleanupRecipeId, "cleanup", customRecipes);
@@ -1057,7 +1007,7 @@ export async function reconcileRunWriteIntents(params: {
   }
   const cleanup = new Map<string, WriteIntentRecord[]>();
   const context = (key: string) => ({ baseUrl: plan.target.base_url, runMarker: plan.run_marker, plan,
-    vars: { rule_id: key, run_marker: plan.run_marker } });
+    vars: { rule_id: key, run_marker: plan.run_marker }, authCookies: auth?.cookies });
   for (const intent of ledger.getWriteIntents(runId)) {
     if (intent.status === "pending" || intent.status === "submit_outcome_unknown") {
       const probe = await runRegisteredRecipe(probeRecipeId, context(intent.record_key),

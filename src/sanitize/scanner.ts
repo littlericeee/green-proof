@@ -8,7 +8,7 @@ const binaryExtensions = new Set([
   ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".sqlite", ".db", ".zip", ".woff", ".woff2",
   ".bmp", ".tiff", ".avif", ".pdf", ".gz", ".tgz", ".7z", ".ttf", ".otf", ".mp4", ".mp3", ".wasm"
 ]);
-const sensitiveNames = new Set(["id_rsa", "cookies.json", "storage-state.json"]);
+const sessionFilename = /^(?:storage-state|auth-state|cookies)(?:[-_.].+)?\.json$/;
 const allowedEnvNames = new Set([".env.example", ".env.test"]);
 const posixHomePath = /(?<![\w/])(?:file:\/\/)?\/(?:Users|home|mnt\/c\/Users)\/[^/\\\r\n"'<>\x60]+\//i;
 const windowsHomePath = /(?<!\w)[a-z]:\\{1,2}Users\\{1,2}[^/\\\r\n"'<>\x60]+\\{1,2}/i;
@@ -21,7 +21,7 @@ const credentials = [
 ];
 
 function isSensitiveFile(name: string): boolean {
-  return sensitiveNames.has(name) || /\.(?:pem|key)$/.test(name) ||
+  return name === "id_rsa" || sessionFilename.test(name) || /\.(?:pem|key)$/.test(name) ||
     (!allowedEnvNames.has(name) && (name === ".env" || name.startsWith(".env.")));
 }
 
@@ -78,7 +78,7 @@ export function scanDirectoryForSanitization(targetDir: string, options?: { bloc
       if (entry.isDirectory()) {
         if (skippedDirectories.has(name)) skipped_files++;
         else scanDirectory(path);
-      } else if (isSensitiveFile(name)) {
+      } else if (isSensitiveFile(name) || /(?:^|\/)auth\/[^/]+\.json$/i.test(file)) {
         findings.push({ file, rule: "sensitive_filename", severity: "error", excerpt: "[sensitive file not opened]" });
         skipped_files++;
       } else if (name === ".git" || !entry.isFile() || binaryExtensions.has(extname(name))) {

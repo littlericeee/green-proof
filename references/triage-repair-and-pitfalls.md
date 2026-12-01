@@ -14,6 +14,8 @@
 - references a `product`-triaged source run;
 - disagrees with the sealed `scenario_sha256` or current `before_locator`.
 
+`repair propose` strips any caller-supplied `verification` or pre-approved status. Run the candidate map before promotion using `run exec --proposal-id <REP-ID>`, record positive/negative ledger evidence via `repair verify --proposal-id <REP-ID> --positive-run <RUN-A> --negative-run <RUN-B>`, approve via `repair approve --proposal-id <REP-ID> --reviewer <name>`, and promote via `repair promote`. Promotion re-checks both evidence runs in `state.sqlite` against the sealed `scenario_sha256` and patched `map_sha256` before saving `ControlMap vN+1`.
+
 `canPromoteRepairProposal()` requires BOTH:
 1. Explicit review approval (`approval.status === "approved"`), AND
 2. Positive + negative verification (`verification.benign_drift_pass === true` AND `verification.drift_plus_bug_fail === true`).

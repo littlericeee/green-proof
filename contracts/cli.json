@@ -21,12 +21,12 @@
       "summary": "Validate a JSON contract against Draft 2020-12 JSON Schema and semantic anti-tamper invariants."
     },
     "spec": {
-      "subcommands": ["seal", "verify-seal", "list"],
-      "summary": "Seal immutable Scenario contracts with canonical SHA-256 digest and verify tamper resistance."
+      "subcommands": ["seal", "verify-seal", "list", "export"],
+      "summary": "Seal and verify Scenario contracts. Write-capable standalone exports require --plan-id for an approved sandbox_fixed plan and bind the target origin, base path and any supplied storage-state path. Execute single-use per_run plans via green-proof run exec."
     },
     "map": {
-      "subcommands": ["register", "list"],
-      "summary": "Register versioned ControlMap files into the external workspace ledger."
+      "subcommands": ["register", "list", "discover"],
+      "summary": "Discover visible controls through read-only same-origin navigation. Register and list versioned ControlMap files."
     },
     "plan": {
       "subcommands": ["create", "approve", "show"],
@@ -34,11 +34,19 @@
     },
     "som": {
       "subcommands": ["capture"],
-      "summary": "Capture a Set-of-Mark numbered overlay screenshot and candidate manifest for complex legacy UI controls."
+      "summary": "Capture a Set-of-Mark overlay and manifest, optionally using --workspace with --auth-alias, or --storage-state."
     },
     "run": {
       "subcommands": ["exec", "reconcile", "show"],
-      "summary": "Execute an approved RunPlan, optionally using --proposal-id to run the digest-bound candidate map before promotion. Reconcile interrupted writes using the original plan snapshot."
+      "summary": "Execute an approved RunPlan with optional --proposal-id. Both exec and reconcile accept --use-account-auth, a matching --auth-alias, or --storage-state for sandbox_fixed and readonly_session plans. Authenticated runs require credentials for reconciliation, including the original alias for account-authenticated runs."
+    },
+    "auth": {
+      "subcommands": ["login", "import", "list", "delete"],
+      "summary": "Capture, import, list and delete workspace Playwright sessions. Output contains profile metadata only."
+    },
+    "prd": {
+      "subcommands": ["import", "list", "read", "search"],
+      "summary": "Import Markdown, text, HTML and DOCX requirements, list outlines, read bounded excerpts and search untrusted reference sections."
     },
     "repair": {
       "subcommands": ["propose", "verify", "approve", "promote", "list"],

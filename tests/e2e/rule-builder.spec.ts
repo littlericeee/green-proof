@@ -384,6 +384,7 @@ test.describe("Green Proof · RuleForge Condition Tree E2E Proof", () => {
         scenario,
         controlMap: applied.controlMap,
         runId: "RUN-DRIFT-POS",
+        proposalId: proposal.proposal_id,
         browser
       });
       expect(posRun.overall_verdict).toBe("PASS");
@@ -406,6 +407,7 @@ test.describe("Green Proof · RuleForge Condition Tree E2E Proof", () => {
         scenario,
         controlMap: applied.controlMap,
         runId: "RUN-DRIFT-NEG",
+        proposalId: proposal.proposal_id,
         browser
       });
       expect(negRun.overall_verdict).toBe("FAIL");

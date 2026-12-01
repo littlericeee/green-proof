@@ -6,7 +6,9 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { expect, test, type Browser } from "@playwright/test";
 import { createSandboxRunPlan } from "../../examples/rule-builder/fixtures.js";
-import { sealScenario } from "../../src/contracts/validator.js";
+import { computeRunPlanDigest, sealScenario } from "../../src/contracts/validator.js";
+import { saveAuthProfileData } from "../../src/auth/store.js";
+import { runCli } from "../../src/cli.js";
 import { executeApprovedPlan, reconcileRunWriteIntents } from "../../src/runner/executor.js";
 import { captureSetOfMark, clickSomCandidate, resolveSomCandidate } from "../../src/runner/som.js";
 import { WorkspaceLedger } from "../../src/storage/ledger.js";
@@ -15,7 +17,7 @@ import type { ControlMapContract, ScenarioContract } from "../../src/types.js";
 async function serve(handler: RequestListener) {
   const server = createServer(handler);
   await new Promise<void>((done, reject) => server.once("error", reject).listen(0, "127.0.0.1", done));
-  return { url: "http://127.0.0.1:" + (server.address() as AddressInfo).port,
+  return { server, url: "http://127.0.0.1:" + (server.address() as AddressInfo).port,
     close: () => new Promise<void>(done => { server.closeAllConnections(); server.close(() => done()); }) };
 }
 
@@ -55,10 +57,12 @@ function fixture(url: string, edit?: (draft: ScenarioContract, map: ControlMapCo
     executeApprovedPlan({ ledger, plan, scenario, controlMap: map, runId, browser }) };
 }
 
-async function app(options: { status?: number; onSubmit?: () => void; delayButton?: boolean; failFirstDelete?: boolean; bodyDelay?: number } = {}) {
+async function app(options: { status?: number; onSubmit?: () => void; delayButton?: boolean; failFirstDelete?: boolean; bodyDelay?: number; requireCookie?: boolean } = {}) {
   let exists = false;
   let deletes = 0;
   const site = await serve((req, res) => {
+    if (options.requireCookie && req.headers.cookie !== "member=fixture") { res.writeHead(404); res.end(); return; }
+    if (req.url === "/api/fixtures/seed") { res.end(JSON.stringify({ ruleId: marker })); return; }
     if (req.url === "/") {
       res.setHeader("content-type", "text/html");
       res.end(`<html><body><script>
@@ -114,6 +118,32 @@ test("UI-only creation waits for mount and response JSON, verifies runtime ID, a
         "rule_builder.probe_condition": async () => ({ ok: true, data: { conditionId: "other", values: { a: 1, b: 2 } } })
       } });
     expect(wrongId.assertions.find(a => a.channel === "backend")?.status).toBe("FAIL");
+  } finally { f.ledger.close(); await site.close(); }
+});
+
+test("approved session cookies authenticate setup, UI, backend, cleanup and recovery using the original account", async ({ browser }) => {
+  const site = await app({ requireCookie: true });
+  const f = fixture(site.url, draft => {
+    draft.preconditions = [{ recipe_id: "rule_builder.seed_draft_rule", params: {} }];
+  });
+  try {
+    saveAuthProfileData(f.ledger, f.plan.account_alias, { cookies: [
+      { name: "member", value: "fixture", domain: new URL(site.url).hostname, path: "/" }
+    ], origins: [] });
+    const args = { ledger: f.ledger, plan: f.plan, scenario: f.scenario, controlMap: f.map, authAlias: f.plan.account_alias, browser };
+    const normal = await executeApprovedPlan({ ...args, runId: "session-normal" });
+    expect(normal.overall_verdict, normal.stop_reason).toBe("PASS");
+    const crash = await executeApprovedPlan({ ...args, runId: "session-recovery", simulateCrashAfterSubmit: true });
+    expect(crash.write_intents[0]?.status).toBe("submit_outcome_unknown");
+    expect(site.exists()).toBe(true);
+    const cliArgs = ["run", "reconcile", "--workspace", f.ledger.workspacePath, "--run-id", crash.run_id,
+      "--probe-recipe", "rule_builder.probe_by_marker", "--cleanup-recipe", "rule_builder.cleanup_rule"];
+    expect(await runCli(cliArgs, () => {})).toBe(11);
+    expect(f.ledger.getWriteIntents(crash.run_id)[0]?.status).toBe("submit_outcome_unknown");
+    expect(site.exists()).toBe(true);
+    expect(await runCli([...cliArgs, "--use-account-auth"], () => {})).toBe(0);
+    expect(site.exists()).toBe(false);
+    expect(site.deletes()).toBe(2);
   } finally { f.ledger.close(); await site.close(); }
 });
 
@@ -183,6 +213,38 @@ test("unresolved business signals and incomplete node scopes fail before a UI wr
       } finally { f.ledger.close(); }
     }
   } finally { await site.close(); }
+});
+
+test("read-only execution blocks WebSockets before the server receives an upgrade", async ({ browser }) => {
+  const site = await serve((_req, res) => {
+    res.setHeader("content-type", "text/html");
+    res.end(`<button hidden data-testid="save">Done</button><script>
+      new WebSocket("ws://" + location.host + "/socket").onclose = () => document.querySelector("button").hidden = false;
+    </script>`);
+  });
+  let upgrades = 0;
+  site.server.on("upgrade", (_req, socket) => { upgrades++; socket.destroy(); });
+  const f = fixture(site.url, draft => {
+    draft.coverage_mode = "ui";
+    draft.cleanup = { required: false };
+    draft.sut_steps = [draft.sut_steps[0]!, { step_id: "S02", action: "assert_visible", control_id: "save", must_use_ui: true }];
+    draft.assertions = [{ assertion_id: "A01", channel: "ui", control_id: "save", mandatory: true, comparator: "exists", expected: true }];
+  });
+  try {
+    for (const scope of ["readonly_session", "sandbox_fixed"] as const) {
+      f.plan.authorization.scope_mode = scope;
+      f.plan.allowed_writes = [];
+      f.plan.allowed_recipes = [];
+      f.plan.cleanup_authorized = false;
+      f.plan.plan_sha256 = computeRunPlanDigest(f.plan);
+      f.ledger.saveRunPlan(f.plan);
+      const result = await f.execute(browser, scope);
+      expect(result.steps.at(-1)?.status).toBe("PASS");
+      expect(result.tamper_checks.unauthorized_writes_detected).toBe(true);
+      expect(result.overall_verdict).toBe("BLOCKED");
+      expect(upgrades).toBe(0);
+    }
+  } finally { f.ledger.close(); await site.close(); }
 });
 
 test("foreign reads cannot satisfy a watch and foreign writes and redirected navigation stay blocked", async ({ browser }) => {

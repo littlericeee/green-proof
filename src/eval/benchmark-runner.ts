@@ -87,6 +87,7 @@ async function runBenchmark(ledger: WorkspaceLedger, headless: boolean): Promise
       map: ReturnType<typeof createRuleBuilderControlMap>;
       browserController?: "playwright" | "playwright_with_som";
       simulateCrashAfterSubmit?: boolean;
+      proposalId?: string;
       somCustomWrongNode?: boolean;
     }): Promise<{ run: RunRecordContract }> => {
       const { scenario } = fixtures[params.split];
@@ -112,6 +113,7 @@ async function runBenchmark(ledger: WorkspaceLedger, headless: boolean): Promise
           plan,
           scenario,
           controlMap: params.map,
+          proposalId: params.proposalId,
           runId: `RUN-${batchId}-${params.sampleId}`,
           headless,
           browser,
@@ -286,6 +288,7 @@ async function runBenchmark(ledger: WorkspaceLedger, headless: boolean): Promise
           groundTruth: "should_pass",
           controlKind: "reordered_tree",
           map: patchedMap,
+          proposalId: proposal.proposal_id,
           browserController: "playwright"
         });
 
@@ -299,6 +302,7 @@ async function runBenchmark(ledger: WorkspaceLedger, headless: boolean): Promise
           groundTruth: "should_fail_bug",
           controlKind: "reordered_tree",
           map: patchedMap,
+          proposalId: proposal.proposal_id,
           browserController: "playwright"
         });
 

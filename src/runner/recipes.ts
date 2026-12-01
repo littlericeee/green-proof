@@ -1,4 +1,4 @@
-import { PolicyError, type RunPlanContract } from "../types.js";
+import { PolicyError, type PlaywrightStorageState, type RunPlanContract } from "../types.js";
 
 export interface RecipeContext {
   baseUrl: string;
@@ -6,6 +6,8 @@ export interface RecipeContext {
   plan: RunPlanContract;
   vars: Record<string, unknown>;
   sameFlowKey?: unknown;
+  sameFlowVarName?: string;
+  authCookies?: PlaywrightStorageState["cookies"];
 }
 
 export interface RecipeOutput {
@@ -62,12 +64,49 @@ export function getPathValue(obj: unknown, dotPath: string): unknown {
   return current;
 }
 
+export function buildCookieHeaderForUrl(cookies: PlaywrightStorageState["cookies"], target: URL | string): string {
+  const targetUrl = new URL(target);
+  return cookies.filter(cookie => {
+    if (cookie.partitionKey) return false;
+    const domain = cookie.domain.toLowerCase();
+    const hostMatches = domain.startsWith(".")
+      ? targetUrl.hostname === domain.slice(1) || targetUrl.hostname.endsWith(domain)
+      : targetUrl.hostname === domain;
+    const path = cookie.path;
+    const pathMatches = path.startsWith("/") && (targetUrl.pathname === path ||
+      targetUrl.pathname.startsWith(path.endsWith("/") ? path : path + "/"));
+    return hostMatches && pathMatches && (!cookie.secure || targetUrl.protocol === "https:") &&
+      (cookie.expires === undefined || cookie.expires === -1 || cookie.expires * 1000 > Date.now()) &&
+      /^[!#$%&'*+.^_`|~\w-]+$/.test(cookie.name) && !/[;\x00-\x1f\x7f]/.test(cookie.value);
+  }).sort((left, right) => right.path.length - left.path.length)
+    .map(cookie => cookie.name + "=" + cookie.value).join("; ");
+}
+
+function fetchForRecipe(ctx: RecipeContext, target: URL | string, init: RequestInit) {
+  const url = new URL(target);
+  if (url.origin !== new URL(ctx.plan.target.base_url).origin) throw new PolicyError("Recipe URL outside target origin");
+  const headers = new Headers(init.headers);
+  const cookie = buildCookieHeaderForUrl(ctx.authCookies ?? [], url);
+  if (cookie) headers.set("cookie", cookie);
+  return fetch(url, { ...init, headers, redirect: "error" });
+}
+
+export function probeIdentityBinding(path: string, sameFlowVarName: string | undefined, identityField: unknown) {
+  const slots = path.split("#", 1)[0]!.matchAll(/\$\{([A-Za-z0-9_.-]+)\}/g);
+  const bound = Array.from(slots).some(([, name]) => name === "same_flow_key" || name === sameFlowVarName);
+  if (!bound && !(typeof identityField === "string" && identityField.trim())) {
+    return "http.readonly_json_probe requires path interpolation of same_flow_var or a matching identity_field";
+  }
+  if (identityField !== undefined && !(typeof identityField === "string" && identityField.trim())) {
+    return "http.readonly_json_probe requires a non-empty identity_field";
+  }
+}
+
 const builtinRecipes: Record<keyof typeof builtinKinds, RecipeHandler> = {
   "rule_builder.seed_draft_rule": async (ctx, params) => {
     const ruleId = typeof params.ruleId === "string" ? params.ruleId : `rule-${ctx.runMarker}`;
-    const res = await fetch(`${ctx.baseUrl}/api/fixtures/seed`, {
+    const res = await fetchForRecipe(ctx, `${ctx.baseUrl}/api/fixtures/seed`, {
       method: "POST",
-      redirect: "error",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ ruleId, runMarker: ctx.runMarker })
     });
@@ -84,8 +123,8 @@ const builtinRecipes: Record<keyof typeof builtinKinds, RecipeHandler> = {
     if (!ruleId || !conditionId) {
       return { ok: false, error: "Missing ruleId or same-flow conditionId for read-only backend probe" };
     }
-    const res = await fetch(`${ctx.baseUrl}/api/rules/${encodeURIComponent(ruleId)}`, {
-      method: "GET", redirect: "error"
+    const res = await fetchForRecipe(ctx, `${ctx.baseUrl}/api/rules/${encodeURIComponent(ruleId)}`, {
+      method: "GET"
     });
     if (!res.ok) {
       return { ok: false, error: `Backend probe failed with HTTP ${res.status}` };
@@ -115,8 +154,8 @@ const builtinRecipes: Record<keyof typeof builtinKinds, RecipeHandler> = {
     if (!ruleId) {
       return { ok: false, error: "Missing ruleId for crash reconciliation probe" };
     }
-    const res = await fetch(`${ctx.baseUrl}/api/rules/${encodeURIComponent(ruleId)}`, {
-      method: "GET", redirect: "error"
+    const res = await fetchForRecipe(ctx, `${ctx.baseUrl}/api/rules/${encodeURIComponent(ruleId)}`, {
+      method: "GET"
     });
     if (res.status === 404) {
       return { ok: true, data: { exists: false, matched_conditions: [] } };
@@ -150,9 +189,9 @@ const builtinRecipes: Record<keyof typeof builtinKinds, RecipeHandler> = {
     if (!ruleId) {
       return { ok: false, error: "No ruleId available for per-record cleanup" };
     }
-    const res = await fetch(
+    const res = await fetchForRecipe(ctx,
       `${ctx.baseUrl}/api/rules/${encodeURIComponent(ruleId)}?runMarker=${encodeURIComponent(ctx.runMarker)}`,
-      { method: "DELETE", redirect: "error" }
+      { method: "DELETE" }
     );
     if (res.status === 404) {
       return { ok: true, data: { deleted: false, already_absent: true, ruleId } };
@@ -169,14 +208,24 @@ const builtinRecipes: Record<keyof typeof builtinKinds, RecipeHandler> = {
     if (!rawPath) {
       return { ok: false, error: "http.readonly_json_probe requires params.path" };
     }
-    const resolvedPath = interpolateTemplate(rawPath, ctx.vars);
+    if (!["string", "number"].includes(typeof ctx.sameFlowKey) || !String(ctx.sameFlowKey).trim()) {
+      return { ok: false, error: "http.readonly_json_probe requires a non-empty same-flow key" };
+    }
+    const error = probeIdentityBinding(rawPath, ctx.sameFlowVarName, params.identity_field);
+    if (error) return { ok: false, error };
+    const resolvedPath = rawPath.replace(/\$\{([A-Za-z0-9_.-]+)\}/g, (_, key: string) =>
+      key === "same_flow_key" || key === ctx.sameFlowVarName ? encodeURIComponent(String(ctx.sameFlowKey)) :
+        String(getPathValue(ctx.vars, key) ?? ""));
     const url = new URL(resolvedPath, ctx.baseUrl);
     if (url.origin !== new URL(ctx.baseUrl).origin) throw new PolicyError("Probe URL outside target origin");
-    const res = await fetch(url, { method: "GET", redirect: "error" });
+    const res = await fetchForRecipe(ctx, url, { method: "GET" });
     if (!res.ok) {
       return { ok: false, error: `Read-only HTTP probe failed with HTTP ${res.status}` };
     }
     const data = (await res.json()) as Record<string, unknown>;
+    if (typeof params.identity_field === "string" && String(getPathValue(data, params.identity_field) ?? "") !== String(ctx.sameFlowKey)) {
+      return { ok: false, error: "Read-only HTTP probe identity_field does not match the same-flow key" };
+    }
     return { ok: true, data };
   }
 };

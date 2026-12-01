@@ -2,9 +2,12 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { computeRunPlanDigest, sealScenario } from "../../../src/contracts/validator.js";
 import { executeApprovedPlan, reconcileRunWriteIntents } from "../../../src/runner/executor.js";
+import { runCli } from "../../../src/cli.js";
+import { saveAuthProfileData } from "../../../src/auth/store.js";
 import { WorkspaceLedger } from "../../../src/storage/ledger.js";
 import { PolicyError, type RunPlanContract } from "../../../src/types.js";
 import { controlMap, runPlan, scenarioDraft, writeIntent } from "./fixtures.js";
@@ -17,6 +20,7 @@ function setup(t: TestContext) {
   draft.preconditions = [{ recipe_id: "rule_builder.seed_draft_rule", params: {} }];
   const scenario = sealScenario(draft);
   const map = controlMap();
+  ledger.saveControlMap(map);
   const plan = runPlan(scenario, map);
   plan.authorization = { approved: true, approver: "reviewer", scope_mode: "per_run" };
   plan.allowed_recipes = ["rule_builder.seed_draft_rule", "rule_builder.probe_by_marker", "rule_builder.cleanup_rule"];
@@ -34,6 +38,50 @@ function setup(t: TestContext) {
       return { ok: false, error: "fixture stops before browser startup" };
     } } });
   return { ws, ledger, plan, save, scenario, execute, seeds: () => seeds };
+}
+
+for (const table of ["sealed_scenarios", "control_maps"]) {
+  test("exec checks the independent " + table + " digest before setup or plan claim", async t => {
+    const f = setup(t);
+    f.ledger.saveSealedScenario(f.scenario);
+    const db = new DatabaseSync(join(f.ws, "state.sqlite"));
+    t.after(() => db.close());
+    db.prepare(`UPDATE ${table} SET digest = ?`).run("0".repeat(64));
+    await assert.rejects(f.execute("tampered"), PolicyError);
+    assert.equal(await runCli(["run", "exec", "--workspace", f.ws, "--plan-id", f.plan.plan_id], () => {}), 11);
+    assert.equal(f.seeds(), 0);
+    assert.equal(f.ledger.listRuns().length, 0);
+    assert.equal(db.prepare("SELECT run_id FROM claimed_plans").get(), undefined);
+  });
+}
+
+for (const mode of ["external_storage_state", "account_alias"] as const) {
+  test(mode + " provenance blocks anonymous reconciliation before probing", async t => {
+    const f = setup(t);
+    f.plan.authorization.scope_mode = "sandbox_fixed";
+    f.save();
+    f.ledger.saveSealedScenario(f.scenario);
+    const state = { cookies: [{ name: "member", value: "synthetic", domain: "example.test", path: "/" }], origins: [] };
+    saveAuthProfileData(f.ledger, f.plan.account_alias, state);
+    const auth = mode === "external_storage_state" ? { storageState: state } : { authAlias: f.plan.account_alias };
+    const runId = "recovery";
+    await executeApprovedPlan({ ledger: f.ledger, scenario: f.scenario, controlMap: controlMap(), plan: f.plan,
+      runId, ...auth, customRecipes: { "rule_builder.seed_draft_rule": async () => ({ ok: false }) } });
+    f.ledger.recordWriteIntent(runId, writeIntent());
+    let probes = 0;
+    const probeRecipeId = "rule_builder.probe_by_marker";
+    const args = { ledger: f.ledger, runId, probeRecipeId, customRecipes: {
+      [probeRecipeId]: async () => { probes++; return { ok: true, data: { exists: false } }; }
+    } };
+    await assert.rejects(reconcileRunWriteIntents(args), /Authenticated run requires matching auth credentials/);
+    if (mode === "account_alias") {
+      await assert.rejects(reconcileRunWriteIntents({ ...args, storageState: state }), PolicyError);
+      await assert.rejects(reconcileRunWriteIntents({ ...args, ...auth, storageState: { cookies: [], origins: [] } }), PolicyError);
+    }
+    assert.equal(probes, 0);
+    assert.equal(f.ledger.getWriteIntents(runId)[0]?.status, "pending");
+    assert.equal((await reconcileRunWriteIntents({ ...args, ...auth })).reconciled[0]?.status, "reconciled_absent");
+  });
 }
 
 test("unsealed, absent, changed, expired and read-only executions have zero setup and evidence side effects", async t => {
@@ -86,6 +134,33 @@ test("admission rejects unsafe IDs, existing evidence and symlink escapes before
   assert.match((await f.execute("original")).stop_reason!, /already exists/);
   assert.deepEqual(f.ledger.getRunRecord("original"), original);
   assert.match((await f.execute("third")).stop_reason!, /already claimed/);
+});
+
+test("exec and reconcile reject mismatched accounts and arbitrary per-run state before reading profiles or running recipes", async t => {
+  const f = setup(t);
+  f.ledger.saveSealedScenario(f.scenario);
+  const options = { ledger: f.ledger, plan: f.plan, controlMap: controlMap(), scenario: f.scenario, runId: "guard" };
+  const cli = (args: string[]) => runCli(["run", ...args, "--workspace", f.ws], () => {});
+  saveAuthProfileData(f.ledger, f.plan.account_alias, { cookies: [], origins: [] });
+  await assert.rejects(executeApprovedPlan({ ...options, authAlias: f.plan.account_alias, storageState: {
+    cookies: [{ name: "member", value: "other", domain: "example.test", path: "/" }], origins: []
+  } }), PolicyError);
+  for (const auth of [{ authAlias: "other" }, { storageStatePath: "absent.json" }]) {
+    await assert.rejects(executeApprovedPlan({ ...options, ...auth }), PolicyError);
+  }
+  for (const selector of [["--auth-alias", "other"], ["--storage-state", "absent.json"]]) {
+    assert.equal(await cli(["exec", "--plan-id", f.plan.plan_id, ...selector]), 11);
+  }
+  assert.equal(f.ledger.listRuns().length, 0);
+  await f.execute("original");
+  f.plan.account_alias = "other";
+  f.plan.authorization.scope_mode = "sandbox_fixed";
+  f.save();
+  for (const selector of [["--auth-alias", "other"], ["--storage-state", "absent.json"]]) {
+    assert.equal(await cli(["reconcile", "--run-id", "original", "--probe-recipe", "rule_builder.probe_by_marker", ...selector]), 11);
+  }
+  assert.equal(await cli(["reconcile", "--run-id", "original", "--probe-recipe", "rule_builder.probe_by_marker",
+    "--auth-alias", "other", "--use-account-auth"]), 2);
 });
 
 test("reconciliation uses the admitted snapshot, strict booleans, per-key cleanup and durable retry progress", async t => {

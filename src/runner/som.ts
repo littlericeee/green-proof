@@ -1,3 +1,4 @@
+import { inferIconKind } from "./icon-kind.js";
 import fs from "node:fs";
 import path from "node:path";
 import type { Page } from "@playwright/test";
@@ -63,19 +64,6 @@ export async function captureSetOfMark(
       overlay.style.zIndex = "2147483647";
       document.body.appendChild(overlay);
 
-      const inferIconKind = (el: HTMLElement): string => {
-        const svg = el.querySelector("svg");
-        if (!svg) return "none";
-        const d = Array.from(svg.querySelectorAll("path, line, polyline, circle, rect"))
-          .map((n) => n.getAttribute("d") || n.outerHTML)
-          .join(" ")
-          .toLowerCase();
-        if (d.includes("m8 3v10") || (d.includes("3v10") && d.includes("8h10"))) return "plus";
-        if (d.includes("m5 3l6 5-6 5") || d.includes("chevron")) return "chevron";
-        if (d.includes("2.5-.5") || d.includes("7.5")) return "edit";
-        if (d.includes("v2.5h4") || d.includes("9.5h4.8")) return "delete";
-        return "svg_icon";
-      };
 
       const perNodeCounters = new Map<string, number>();
       const collected: Array<{
@@ -86,7 +74,7 @@ export async function captureSetOfMark(
         aria_label: string;
         text: string;
         has_text: boolean;
-        icon_kind: string;
+        svgMarkup: string | null;
         svg_fingerprint: string;
         ancestor_node_id: string;
         relative_index_in_node: number;
@@ -113,7 +101,7 @@ export async function captureSetOfMark(
         const relIdx = (perNodeCounters.get(ancestorNodeId) ?? 0) + 1;
         perNodeCounters.set(ancestorNodeId, relIdx);
 
-        const text = (el.innerText || el.textContent || "").trim();
+        const text = el.matches("input, textarea, select") ? "" : (el.innerText ?? "").trim();
         const ariaLabel = el.getAttribute("aria-label") ?? "";
         const accessibleName = (ariaLabel || el.getAttribute("title") || text).trim();
         const svg = el.querySelector("svg");
@@ -146,6 +134,12 @@ export async function captureSetOfMark(
         box.appendChild(badge);
         overlay.appendChild(box);
 
+        const escape = (s: string) => s.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
+        const attrs = ["role", "type", "data-testid", "data-action", "aria-label", "class"].flatMap(attr => {
+          const value = el.getAttribute(attr);
+          return value ? [" " + attr + '="' + escape(value.slice(0, 48)) + '"'] : [];
+        }).join("");
+        const summary = "<" + el.localName + attrs + ">" + (svg ? "<svg>…</svg>" : escape(text.slice(0, 32))) + "</" + el.localName + ">";
         collected.push({
           mark_id: markId,
           tag: el.tagName.toLowerCase(),
@@ -154,7 +148,7 @@ export async function captureSetOfMark(
           aria_label: ariaLabel,
           text,
           has_text: text.length > 0,
-          icon_kind: inferIconKind(el),
+          svgMarkup: svg?.innerHTML ?? null,
           svg_fingerprint: svgFp,
           ancestor_node_id: ancestorNodeId,
           relative_index_in_node: relIdx,
@@ -164,7 +158,7 @@ export async function captureSetOfMark(
             width: Math.round(rect.width * 100) / 100,
             height: Math.round(rect.height * 100) / 100
           },
-          dom_snippet: el.outerHTML.replace(/\s+/g, " ").trim().slice(0, 220)
+          dom_snippet: summary
         });
       }
 
@@ -187,7 +181,10 @@ export async function captureSetOfMark(
   return {
     annotated_image_path: options.outputPath,
     annotated_image_sha256,
-    candidates
+    candidates: candidates.map(({ svgMarkup, ...candidate }) => ({
+      ...candidate, svg_fingerprint: candidate.svg_fingerprint ? sha256Hex(candidate.svg_fingerprint) : "",
+      icon_kind: inferIconKind(svgMarkup, candidate.text)
+    }))
   };
 }
 
@@ -288,16 +285,19 @@ export async function resolveSomCandidate(params: {
 export async function clickSomCandidate(page: Page, candidate: SomCandidate): Promise<void> {
   const cx = candidate.bbox.x + candidate.bbox.width / 2;
   const cy = candidate.bbox.y + candidate.bbox.height / 2;
-  const matches = await page.evaluate(({ cx, cy, candidate }) => {
+  const fingerprint = await page.evaluate(({ cx, cy, candidate }) => {
     const hit = document.elementFromPoint(cx, cy)?.closest<HTMLElement>(
       'button, [role="button"], a[href], input, select, textarea, [data-action]'
     );
-    if (!hit || hit.tagName.toLowerCase() !== candidate.tag) return false;
+    if (!hit || hit.tagName.toLowerCase() !== candidate.tag) return null;
     const node = hit.closest("[data-node-id]")?.getAttribute("data-node-id") ?? "";
     const svg = hit.querySelector("svg")?.innerHTML.replace(/\s+/g, " ").trim().slice(0, 120) ?? "";
-    const name = (hit.getAttribute("aria-label") || hit.getAttribute("title") || hit.innerText || hit.textContent || "").trim();
-    return node === candidate.ancestor_node_id && svg === candidate.svg_fingerprint && name === candidate.accessible_name;
+    const text = hit.matches("input, textarea, select") ? "" : hit.innerText;
+    const name = (hit.getAttribute("aria-label") || hit.getAttribute("title") || text || "").trim();
+    return node === candidate.ancestor_node_id && name === candidate.accessible_name ? svg : null;
   }, { cx, cy, candidate });
-  if (!matches) throw new Error("SOM_STALE_COORDINATES: hit target changed since capture");
+  if (fingerprint === null || (fingerprint !== candidate.svg_fingerprint && sha256Hex(fingerprint) !== candidate.svg_fingerprint)) {
+    throw new Error("SOM_STALE_COORDINATES: hit target changed since capture");
+  }
   await page.mouse.click(cx, cy);
 }

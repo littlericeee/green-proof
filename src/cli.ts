@@ -5,6 +5,10 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import {
+  captureInteractiveAuthLogin, deleteAuthProfile, importAuthProfile, listAuthProfiles,
+  browserStorageState, checkRunAuth, loadAuthProfileState, readExternalStorageState
+} from "./auth/store.js";
+import {
   computeControlMapDigest,
   computeRunPlanDigest,
   resolveContractsDir,
@@ -14,6 +18,7 @@ import {
 } from "./contracts/validator.js";
 import { installHooks, resolveHookEntryScript, type HookHost, type HookScope } from "./hooks/lifecycle.js";
 import { generateReportBundle } from "./report/generator.js";
+import { installOriginGuard } from "./runner/origin-guard.js";
 import { scanDirectoryForSanitization } from "./sanitize/scanner.js";
 import { runGitDiffSelect } from "./select/diff-selector.js";
 import { atomicWriteJson, atomicWriteText, WorkspaceLedger } from "./storage/ledger.js";
@@ -56,6 +61,36 @@ function reqFlag(flags: Record<string, string | boolean>, name: string): string 
     throw new CliError(`Missing required option --${name}`, EXIT_CODES.INVALID_ARGS);
   }
   return val;
+}
+
+type Flags = Record<string, string | boolean>;
+
+function optionalFlag(flags: Flags, name: string): string | undefined {
+  return flags[name] === undefined ? undefined : reqFlag(flags, name);
+}
+
+function numericFlag(flags: Flags, name: string): number | undefined {
+  const value = optionalFlag(flags, name);
+  return value === undefined ? undefined : Number(value);
+}
+
+function switchFlag(flags: Flags, name: string): boolean {
+  if (flags[name] === undefined) return false;
+  if (flags[name] !== true) throw new CliError(`--${name} takes no value`, EXIT_CODES.INVALID_ARGS);
+  return true;
+}
+
+function checkAuthFlags(flags: Flags, accountAllowed: boolean): void {
+  const choices = ["auth-alias", "storage-state", "use-account-auth"].filter(name => flags[name] !== undefined);
+  if (choices.length > 1) throw new CliError("Choose only one authentication option", EXIT_CODES.INVALID_ARGS);
+  if (flags["use-account-auth"] !== undefined && (!accountAllowed || flags["use-account-auth"] !== true)) {
+    throw new CliError("--use-account-auth is a run exec/reconcile switch", EXIT_CODES.INVALID_ARGS);
+  }
+}
+
+function loadSelectedState(alias: string | undefined, path: string | undefined, ledger?: WorkspaceLedger) {
+  if (alias !== undefined && ledger) return loadAuthProfileState(ledger, alias).state;
+  if (path !== undefined) return readExternalStorageState(path).state;
 }
 
 function readJsonFile<T>(filePath: string): T {
@@ -118,14 +153,18 @@ async function main(args: string[], out: typeof writeOutput): Promise<number> {
   if (!cmd || cmd === "--help" || cmd === "-h") {
     out({
       name: "green-proof",
-      version: "0.1.0",
+      version: "0.2.0",
       commands: [
         "doctor",
         "init <workspace>",
         "validate --kind <kind> <file>",
         "spec seal|verify-seal|list",
+        "spec export --workspace <ws> --scenario-id <id> --map-id <id> [--plan-id <PLAN-ID>] [--scenario-version <n>] [--map-version <n>] [--base-url <url>] [--storage-state <path>] [--strict-deterministic] --out <file.spec.ts>",
         "map register|list",
+        "map discover --url <url> [--workspace <ws>] [--auth-alias <alias> | --storage-state <path>] [--map-id <id>] [--version <n>] [--build-id <id>] [--max-pages <n>] [--max-controls <n>] [--out <file>] [--register] [--headed]",
         "plan create|approve|show",
+        "auth login|import|list|delete",
+        "prd import|list|read|search",
         "som capture",
         "run exec|reconcile|show",
         "repair propose|verify|approve|promote|list",
@@ -172,6 +211,20 @@ async function main(args: string[], out: typeof writeOutput): Promise<number> {
     const ws = reqFlag(flags, "workspace");
     const ledger = new WorkspaceLedger(ws);
     try {
+      if (sub === "export") {
+        const outputPath = path.resolve(reqFlag(flags, "out"));
+        if (!outputPath.endsWith(".spec.ts")) throw new CliError("--out must name a .spec.ts file", EXIT_CODES.INVALID_ARGS);
+        const { exportSealedScenarioToPlaywright } = await import("./export/spec-exporter.js");
+        const { spec, ...summary } = exportSealedScenarioToPlaywright({
+          ledger, scenarioId: reqFlag(flags, "scenario-id"), mapId: reqFlag(flags, "map-id"), planId: optionalFlag(flags, "plan-id"),
+          scenarioVersion: numericFlag(flags, "scenario-version"), mapVersion: numericFlag(flags, "map-version"),
+          baseUrl: optionalFlag(flags, "base-url"), storageStatePath: optionalFlag(flags, "storage-state"),
+          strictDeterministic: switchFlag(flags, "strict-deterministic")
+        });
+        atomicWriteText(outputPath, spec);
+        out({ exported: true, output_path: outputPath, ...summary });
+        return EXIT_CODES.SUCCESS;
+      }
       if (sub === "seal") {
         const filePath = positional[0];
         if (!filePath) throw new CliError("Usage: green-proof spec seal --workspace <ws> <scenario.json>", EXIT_CODES.INVALID_ARGS);
@@ -214,6 +267,30 @@ async function main(args: string[], out: typeof writeOutput): Promise<number> {
   if (cmd === "map") {
     const sub = args[1];
     const { positional, flags } = parseFlags(args.slice(2));
+    if (sub === "discover") {
+      checkAuthFlags(flags, false);
+      const register = switchFlag(flags, "register");
+      const alias = optionalFlag(flags, "auth-alias");
+      const workspace = register || alias ? reqFlag(flags, "workspace") : optionalFlag(flags, "workspace");
+      const file = optionalFlag(flags, "out");
+      const outputPath = file && path.resolve(file);
+      const ledger = workspace ? new WorkspaceLedger(workspace) : undefined;
+      try {
+        const { discoverControlMap } = await import("./discover/mapper.js");
+        const result = await discoverControlMap({
+          url: reqFlag(flags, "url"), mapId: optionalFlag(flags, "map-id"), buildId: optionalFlag(flags, "build-id"),
+          version: numericFlag(flags, "version"), maxPages: numericFlag(flags, "max-pages"), maxControls: numericFlag(flags, "max-controls"),
+          storageState: loadSelectedState(alias, optionalFlag(flags, "storage-state"), ledger),
+          headless: !switchFlag(flags, "headed")
+        });
+        const map = result.control_map;
+        if (register) ledger!.saveControlMap(map);
+        if (outputPath) atomicWriteJson(outputPath, map);
+        out({ map_id: map.map_id, version: map.version, map_sha256: computeControlMapDigest(map),
+          registered: register, ...(outputPath && { output_path: outputPath }), ...result });
+        return EXIT_CODES.SUCCESS;
+      } finally { ledger?.close(); }
+    }
     const ws = reqFlag(flags, "workspace");
     const ledger = new WorkspaceLedger(ws);
     try {
@@ -295,20 +372,63 @@ async function main(args: string[], out: typeof writeOutput): Promise<number> {
     }
   }
 
+  if (cmd === "auth" || cmd === "prd") {
+    const sub = args[1];
+    const { positional, flags } = parseFlags(args.slice(2));
+    const ledger = new WorkspaceLedger(reqFlag(flags, "workspace"));
+    try {
+      if (cmd === "auth") {
+        if (sub === "list") out({ profiles: listAuthProfiles(ledger) });
+        else if (sub === "delete") out(deleteAuthProfile(ledger, reqFlag(flags, "alias")));
+        else if (sub === "import") {
+          if (positional.length !== 1) throw new CliError("auth import requires one storageState file", EXIT_CODES.INVALID_ARGS);
+          out(importAuthProfile(ledger, reqFlag(flags, "alias"), positional[0]!));
+        } else if (sub === "login") {
+          out(await captureInteractiveAuthLogin({ ledger, alias: reqFlag(flags, "alias"), url: reqFlag(flags, "url"),
+            waitUrlPattern: optionalFlag(flags, "wait-url"), headless: flags.headless === true, timeoutMs: numericFlag(flags, "timeout-ms") }));
+        } else throw new CliError("Expected auth login, import, list or delete", EXIT_CODES.INVALID_ARGS);
+      } else if (sub === "import") {
+        if (positional.length !== 1) throw new CliError("prd import requires one source file", EXIT_CODES.INVALID_ARGS);
+        out(ledger.importPrdDocument({ moduleId: reqFlag(flags, "module"), filePath: positional[0]!, title: optionalFlag(flags, "title") }));
+      } else if (sub === "list") {
+        out({ docs: ledger.listPrdDocuments(optionalFlag(flags, "module")) });
+      } else if (sub === "read") {
+        out(ledger.readPrdDocument({ prdId: reqFlag(flags, "id"), section: optionalFlag(flags, "section"), maxChars: numericFlag(flags, "max-chars") }));
+      } else if (sub === "search") {
+        out(ledger.searchPrdSections({ query: reqFlag(flags, "query"), moduleId: optionalFlag(flags, "module"), limit: numericFlag(flags, "limit") }));
+      } else throw new CliError("Expected prd import, list, read or search", EXIT_CODES.INVALID_ARGS);
+      return EXIT_CODES.SUCCESS;
+    } finally { ledger.close(); }
+  }
+
   if (cmd === "som") {
     const sub = args[1];
     const { flags } = parseFlags(args.slice(2));
     if (sub !== "capture") throw new CliError("Usage: green-proof som capture --url <url> --output <png>", EXIT_CODES.INVALID_ARGS);
-    const url = reqFlag(flags, "url");
+    checkAuthFlags(flags, false);
+    const url = URL.parse(reqFlag(flags, "url"));
+    if (!url || !["http:", "https:"].includes(url.protocol)) throw new PolicyError("Capture URL must use HTTP or HTTPS");
     const outputPath = reqFlag(flags, "output");
     const containerSelector = typeof flags["container"] === "string" ? flags["container"] : undefined;
+    const alias = optionalFlag(flags, "auth-alias");
+    const ledger = alias ? new WorkspaceLedger(reqFlag(flags, "workspace")) : undefined;
+    let storageState;
+    try { storageState = browserStorageState(loadSelectedState(alias, optionalFlag(flags, "storage-state"), ledger)); }
+    finally { ledger?.close(); }
     const { chromium } = await import("@playwright/test");
     const { captureSetOfMark } = await import("./runner/som.js");
     const browser = await chromium.launch({ headless: flags["headed"] !== true });
     try {
-      const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
-      await page.goto(url, { waitUntil: "networkidle" });
-      const res = await captureSetOfMark(page, { outputPath, containerSelector });
+      const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, storageState, serviceWorkers: "block" }).catch(error => {
+        if (storageState) throw new Error("Could not initialize browser context with storageState");
+        throw error;
+      });
+      const page = await context.newPage();
+      const blockedRequests: string[] = [];
+      await installOriginGuard(context, page, url.origin, [], blockedRequests);
+      await context.routeWebSocket("**/*", socket => socket.close());
+      await page.goto(url.href, { waitUntil: "networkidle" });
+      const res = { ...await captureSetOfMark(page, { outputPath, containerSelector }), blocked_requests: blockedRequests };
       if (typeof flags["manifest-out"] === "string") {
         atomicWriteJson(flags["manifest-out"], res);
       }
@@ -322,6 +442,7 @@ async function main(args: string[], out: typeof writeOutput): Promise<number> {
   if (cmd === "run") {
     const sub = args[1];
     const { flags } = parseFlags(args.slice(2));
+    if (sub === "exec" || sub === "reconcile") checkAuthFlags(flags, true);
     const ws = reqFlag(flags, "workspace");
     const ledger = new WorkspaceLedger(ws);
     try {
@@ -331,12 +452,15 @@ async function main(args: string[], out: typeof writeOutput): Promise<number> {
         const plan = ledger.getRunPlan(planId);
         if (!plan) throw new CliError(`RunPlan not found: ${planId}`, EXIT_CODES.CONTRACT_VALIDATION_FAILED);
         if (!plan.authorization.approved) throw new PolicyError("RunPlan is not approved");
-        const scenario = ledger.getSealedScenario(plan.scenario_ref.scenario_id, plan.scenario_ref.version);
+        const authAlias = flags["use-account-auth"] ? plan.account_alias : optionalFlag(flags, "auth-alias");
+        const storageStatePath = optionalFlag(flags, "storage-state");
+        checkRunAuth(plan, { authAlias, storageStatePath });
+        const scenario = ledger.getVerifiedSealedScenario(plan.scenario_ref.scenario_id, plan.scenario_ref.version);
         if (!scenario) throw new CliError(`Sealed Scenario not found: ${plan.scenario_ref.scenario_id} v${plan.scenario_ref.version}`, EXIT_CODES.CONTRACT_VALIDATION_FAILED);
         const candidateId = flags["proposal-id"];
         const proposal = candidateId === undefined ? undefined : ledger.getRepairProposal(reqFlag(flags, "proposal-id"));
         if (candidateId && !proposal) throw new ContractError("Repair proposal not found");
-        const map = proposal ? ledger.repairCandidate(proposal) : ledger.getControlMap(plan.map_ref.map_id, plan.map_ref.version);
+        const map = proposal ? ledger.repairCandidate(proposal) : ledger.getVerifiedControlMap(plan.map_ref.map_id, plan.map_ref.version);
         if (!map) throw new CliError(`ControlMap not found: ${plan.map_ref.map_id} v${plan.map_ref.version}`, EXIT_CODES.CONTRACT_VALIDATION_FAILED);
 
         const { executeApprovedPlan } = await import("./runner/executor.js");
@@ -345,7 +469,9 @@ async function main(args: string[], out: typeof writeOutput): Promise<number> {
           plan,
           scenario,
           controlMap: map,
+          proposalId: proposal?.proposal_id,
           runId,
+          authAlias, storageState: loadSelectedState(undefined, storageStatePath),
           headless: flags["headed"] !== true,
           simulateCrashAfterSubmit: flags["simulate-crash-after-submit"] === true
         });
@@ -369,6 +495,8 @@ async function main(args: string[], out: typeof writeOutput): Promise<number> {
           ledger,
           runId,
           probeRecipeId: probe,
+          authAlias: optionalFlag(flags, "auth-alias"), storageStatePath: optionalFlag(flags, "storage-state"),
+          useAccountAuth: switchFlag(flags, "use-account-auth"),
           ...(cleanup ? { cleanupRecipeId: cleanup } : {})
         });
         out(result);

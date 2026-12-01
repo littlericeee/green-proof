@@ -25,6 +25,18 @@ function workspace() {
   return { ws, json, cli };
 }
 
+test("discovery rejects conflicting auth, missing workspaces, invalid protocols and crawl limits before launch", async () => {
+  for (const [status, args] of [
+    [2, ["--auth-alias", "fixture", "--storage-state", "unused"]],
+    [2, ["--register"]], [2, ["--auth-alias", "fixture"]],
+    [11, ["--url", "file:///synthetic"]], [11, ["--url", "invalid"]],
+    [10, ["--max-pages", "0"]], [10, ["--max-pages", "21"]], [10, ["--max-pages", "1.5"]],
+    [10, ["--max-controls", "0"]], [10, ["--max-controls", "201"]], [10, ["--max-controls", "invalid"]]
+  ] as const) {
+    assert.equal(await runCli(["map", "discover", "--url", "https://example.test", ...args], () => {}), status);
+  }
+});
+
 test("CLI strips real plan approvals, binds approval to the current digest, and exits with contract codes", async () => {
   const { ws, json, cli } = workspace();
   const plan = runPlan();
@@ -110,4 +122,59 @@ test("CLI full-suite fallback requires an authoritative list including unmapped 
   ledger.close();
   assert.deepEqual((await cli(0, ...args)).selected_scenarios.map((s: { scenario_id: string }) => s.scenario_id), ["RULE_CREATE"]);
   assert.equal((await cli(0, ...args, "--all-scenarios", "EXPLICIT")).selected_scenarios[0].scenario_id, "EXPLICIT");
+});
+
+test("auth CLI returns only metadata, deletes individual aliases and rejects conflicting selectors", async () => {
+  const { ws, cli, json } = workspace();
+  const secret = "fixture-cookie-private", local = "fixture-storage-private";
+  const file = json("session", {
+    cookies: [{ name: "demo", value: secret, domain: "example.test", path: "/" }],
+    origins: [{ origin: "https://example.test", localStorage: [{ name: "item", value: local }] }]
+  });
+  const imported = await cli(0, "auth", "import", "--alias", "acct", file);
+  assert.equal(imported.cookie_count, 1);
+  assert.equal(imported.local_storage_key_count, 1);
+  const listing = await cli(0, "auth", "list");
+  assert.deepEqual(listing.profiles, [imported]);
+  for (const result of [imported, listing]) {
+    assert.ok(!JSON.stringify(result).includes(secret));
+    assert.ok(!JSON.stringify(result).includes(local));
+  }
+  for (const args of [
+    ["run", "exec", "--auth-alias", "acct", "--storage-state", file],
+    ["run", "exec", "--use-account-auth", "--storage-state", file],
+    ["run", "exec", "--auth-alias", "acct", "--use-account-auth"],
+    ["som", "capture", "--auth-alias", "acct", "--storage-state", file]
+  ]) await cli(2, ...args);
+  await cli(11, "auth", "login", "--alias", "acct", "--url", "file:///example");
+  await cli(10, "auth", "login", "--alias", "acct", "--url", "https://example.test", "--wait-url", "[");
+  writeFileSync(join(ws, "broken.json"), secret);
+  const failure = await cli(10, "auth", "import", "--alias", "acct", join(ws, "broken.json"));
+  assert.ok(!JSON.stringify(failure).includes(secret));
+  assert.deepEqual(await cli(0, "auth", "delete", "--alias", "acct"), { deleted: true, alias: "acct" });
+  assert.deepEqual((await cli(0, "auth", "list")).profiles, []);
+});
+
+test("PRD CLI lists outlines, reads bounded sections, and searches within a module", async () => {
+  const { ws, cli } = workspace();
+  const file = join(ws, "spec.md");
+  writeFileSync(file, "# 主流程\nbody-only item\n## 条件树\n" + "workflow ".repeat(100));
+  const doc = await cli(0, "prd", "import", "--module", "review", "--title", "审批", file);
+  assert.equal(doc.prd_id, "PRD-000001");
+  assert.equal(doc.title, "审批");
+  const list = await cli(0, "prd", "list", "--module", "review");
+  assert.equal(list.docs[0].outline.length, 2);
+  assert.doesNotMatch(JSON.stringify(list), /body-only item|"content"/);
+  const read = await cli(0, "prd", "read", "--id", doc.prd_id, "--section", "sec-002", "--max-chars", "100");
+  assert.equal(read.excerpt.length, 100);
+  assert.equal(read.truncated, true);
+  const search = await cli(0, "prd", "search", "--query", "条件树 workflow", "--limit", "1", "--module", "review");
+  assert.deepEqual(search.hits.map((hit: { section_id: string }) => hit.section_id), ["SEC-002"]);
+  for (const result of [read, search]) {
+    assert.equal(result.trust_level, "untrusted_reference");
+    assert.match(result.reference_notice, /never modify or weaken sealed Scenario assertions/);
+  }
+  assert.equal((await cli(0, "prd", "search", "--query", "workflow", "--module", "other")).count, 0);
+  await cli(10, "prd", "read", "--id", doc.prd_id, "--max-chars", "bad");
+  await cli(10, "prd", "search", "--query", "workflow", "--limit", "51");
 });
