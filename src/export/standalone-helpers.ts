@@ -14,7 +14,7 @@ function isWriteAllowed(method: string, urlPath: string, allowedWrites: string[]
   });
 }
 
-async function installOriginGuard(context: BrowserContext, page: Page, targetOrigin: string, allowedWrites: string[], blockedRequests: string[]) {
+async function installOriginGuard(context: BrowserContext, page: Page, targetOrigin: string, allowedWrites: string[], blockedRequests: string[], hasActiveWriteIntent: () => boolean = () => false) {
   await context.routeWebSocket("**/*", socket => {
     const url = new URL(socket.url());
     blockedRequests.push("WS " + url.origin + url.pathname);
@@ -38,7 +38,7 @@ async function installOriginGuard(context: BrowserContext, page: Page, targetOri
           const write = !["GET", "HEAD", "OPTIONS"].includes(method);
           const preservesWrite = write && status !== 303 && !(method === "POST" && [301, 302].includes(status));
           blocked = !next || ((event.resourceType === "Document" || preservesWrite) && next.origin !== targetOrigin)
-            || (preservesWrite && !isWriteAllowed(method, next.pathname, allowedWrites));
+            || (preservesWrite && (!hasActiveWriteIntent() || !isWriteAllowed(method, next.pathname, allowedWrites)));
           if (blocked) blockedRequests.push(method + " " + (next ? next.origin + next.pathname : "(invalid redirect)"));
         }
         const { requestId } = event;
@@ -58,7 +58,7 @@ async function installOriginGuard(context: BrowserContext, page: Page, targetOri
     const method = req.method().toUpperCase();
     const url = new URL(req.url());
     const write = !["GET", "HEAD", "OPTIONS"].includes(method);
-    if ((write && (url.origin !== targetOrigin || !isWriteAllowed(method, url.pathname, allowedWrites)))
+    if ((write && (!hasActiveWriteIntent() || url.origin !== targetOrigin || !isWriteAllowed(method, url.pathname, allowedWrites)))
         || (req.isNavigationRequest() && url.origin !== targetOrigin)) {
       blockedRequests.push(method + " " + url.origin + url.pathname);
       await route.abort("blockedbyclient");
@@ -71,6 +71,11 @@ async function installOriginGuard(context: BrowserContext, page: Page, targetOri
         await route.abort("blockedbyclient");
         return;
       }
+    }
+    if (write && !hasActiveWriteIntent()) {
+      blockedRequests.push(method + " " + url.origin + url.pathname);
+      await route.abort("blockedbyclient");
+      return;
     }
     await route.continue();
   });
@@ -203,6 +208,7 @@ function observeNetwork(page: Page, watches: Watch[], runtimeVars: Vars, sameFlo
       await action(remaining);
       if (waitFor) await expect.poll(() => history.has(waitFor), { timeout: remaining() }).toBe(true);
       else if (watchId) await expect.poll(() => capture.events.some(e => e.watch.watch_id === watchId), { timeout: remaining() }).toBe(true);
+      if (capture.events.some(event => [502, 503, 504].includes(event.status))) throw new Error("Environment failure in watched response");
       if (write) {
         const evidence = capture.events.filter(e => e.sameStep && e.watch.watch_id === watchId && !["GET", "HEAD", "OPTIONS"].includes(e.watch.method));
         expect(evidence.length, "Write requires a same-step write response").toBeGreaterThan(0);
@@ -216,7 +222,9 @@ function observeNetwork(page: Page, watches: Watch[], runtimeVars: Vars, sameFlo
         new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("Watched response body timed out")), remaining()); })
       ]);
       for (const values of fields) {
+        const marker = runtimeVars.run_marker;
         Object.assign(runtimeVars, values);
+        runtimeVars.run_marker = marker;
         Object.assign(sameFlowVars, values);
       }
     } finally { clearTimeout(timer); }

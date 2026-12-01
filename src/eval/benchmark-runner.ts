@@ -155,11 +155,14 @@ async function runBenchmark(ledger: WorkspaceLedger, headless: boolean): Promise
           try {
             const result = await reconcileRunWriteIntents({ ledger, runId: run.run_id,
               probeRecipeId: "rule_builder.probe_by_marker", cleanupRecipeId: "rule_builder.cleanup_rule" });
-            evidence.reconciled_exists = result.reconciled.length > 0 && result.reconciled.every(i => i.status === "reconciled_exists");
+            const interrupted = run.write_intents.filter(intent => intent.status === "submit_outcome_unknown" &&
+              scenario.sut_steps.some(step => step.is_write_action && step.step_id === intent.step_id));
+            evidence.reconciled_exists = interrupted.length > 0 && interrupted.every(intent =>
+              result.reconciled.some(outcome => outcome.intent_id === intent.intent_id && outcome.status === "reconciled_cleaned"));
             evidence.cleanup_ok = result.cleanup_ok && result.cleanup_executed;
             const keys = new Set(result.reconciled.map(i => i.record_key));
             const checks = await Promise.all([...keys].map(ruleId => runRegisteredRecipe("rule_builder.probe_by_marker",
-              { baseUrl: srv.url, plan, runMarker: marker, vars: {} }, { ruleId, runMarker: marker })));
+              { baseUrl: srv.url, plan, runMarker: run.run_marker!, vars: {} }, { ruleId })));
             evidence.confirmed_absent = keys.size > 0 && checks.every(check => check.ok && check.data?.exists === false);
           } catch {
             // The release gate reports which recovery evidence is missing.
@@ -452,6 +455,7 @@ async function runBenchmark(ledger: WorkspaceLedger, headless: boolean): Promise
     bugs: ledger.listBugs(),
     testability_debt: ledger.listTestabilityDebt(),
     repair_proposals: ledger.listRepairProposals(),
+    evidenceDirectory: run => ledger.evidenceDirectory(run),
     embed_screenshots_as_data_uri: true
   });
 

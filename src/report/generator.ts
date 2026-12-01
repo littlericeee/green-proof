@@ -1,8 +1,9 @@
-import { readFileSync, statSync } from "node:fs";
-import { extname } from "node:path";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, realpathSync } from "node:fs";
+import { extname, isAbsolute, relative, resolve, sep } from "node:path";
 import type {
   AssertionResultRecord, OverallVerdict, ReportBundleInput, ReportBundleOutput, RunRecordContract, TriageCategory
 } from "../types.js";
+import { sha256Hex } from "../contracts/validator.js";
 import { filterScript, reportStyles } from "./offline-assets.js";
 
 const verdicts = ["PASS", "FAIL", "BLOCKED", "INCOMPLETE", "NOT_RUN"] satisfies OverallVerdict[];
@@ -18,6 +19,7 @@ type Table = { columns: string[]; rows: Cell[][]; empty: string; compareValues?:
 type EvidenceSection = { title: string; table: Table };
 type RunView = {
   run: RunRecordContract;
+  evidenceDir?: string;
   locks: string[];
   eligible: boolean;
   flowIds: string[];
@@ -96,12 +98,15 @@ function assertionTable(assertions: AssertionResultRecord[]): Table {
   };
 }
 
-function runView(run: RunRecordContract): RunView {
+function runView(run: RunRecordContract, evidenceDir?: string): RunView {
   const { steps, cleanup_result: cleanup, tamper_checks: checks, triage } = run;
   const flowIds = [...new Set(run.assertions.flatMap(assertion => assertion.same_flow_key ? [assertion.same_flow_key] : []))].sort();
   const backend = run.assertions.filter(assertion => assertion.channel === "backend" && assertion.mandatory);
   const requiredAssertionFailed = run.assertions.some(assertion => assertion.mandatory && assertion.status !== "PASS");
   const locks = [
+    requiredAssertionFailed && "Mandatory assertion failed or unverified",
+    (run.phase !== "finalized" || !run.assertions.length) && "Run evidence incomplete",
+    (run.overall_verdict !== "PASS" || !run.release_gate_eligible) && "Run ineligible for release",
     !checks.scenario_hash_valid && "Scenario seal invalid",
     (!checks.ui_steps_verified || steps.length === 0 || steps.some(step => !step.must_use_ui_verified)) && "UI execution unverified",
     checks.unauthorized_writes_detected && "Unauthorized writes detected",
@@ -149,13 +154,13 @@ function runView(run: RunRecordContract): RunView {
     ...(run.write_intents.length ? [{ title: "Write intents", table: {
       columns: ["Intent", "Step", "Record", "State", "Created", "Updated", "Reconciliation"],
       rows: run.write_intents.map(intent => [
-        intent.intent_id, intent.step_id, intent.record_key, intent.status,
+        intent.intent_id, intent.step_id, intent.record_key ?? undefined, intent.status,
         intent.created_at, intent.updated_at, intent.reconciliation_note
       ]),
       empty: ""
     } }] : [])
   ];
-  return { run, locks, eligible, flowIds, sections };
+  return { run, evidenceDir, locks, eligible, flowIds, sections };
 }
 
 function coverageTable(coverage: CoverageRow[], byRun: Map<RunRecordContract, RunView>): Table {
@@ -207,27 +212,37 @@ function repairTable(repairs: NonNullable<ReportBundleInput["repair_proposals"]>
   };
 }
 
-function screenshotData(path: string): string | undefined {
+function screenshotData(path: string, digest?: string, directory?: string): string | undefined {
   const mime = rasterTypes.get(extname(path).toLowerCase());
-  if (!mime) return undefined;
+  if (!mime || !digest || !directory) return undefined;
   try {
-    if (statSync(path).isFile()) return `data:${mime};base64,${readFileSync(path).toString("base64")}`;
+    const root = realpathSync(directory);
+    const file = resolve(root, path);
+    const local = relative(root, file);
+    if (root !== resolve(directory) || !local || isAbsolute(local) || local === ".." || local.startsWith(".." + sep) ||
+        lstatSync(file).isSymbolicLink() || realpathSync(file) !== file) return undefined;
+    const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      if (!fstatSync(fd).isFile() || realpathSync(file) !== file) return undefined;
+      const bytes = readFileSync(fd);
+      if (sha256Hex(bytes) === digest) return `data:${mime};base64,${bytes.toString("base64")}`;
+    } finally { closeSync(fd); }
   } catch {
     // The evidence path remains visible when a screenshot cannot be embedded.
   }
   return undefined;
 }
 
-function screenshotFigures(run: RunRecordContract, embed: boolean): string {
+function screenshotFigures(run: RunRecordContract, embed: boolean, directory?: string): string {
   if (!embed) return "";
   return run.steps.flatMap(step => {
-    const images: Array<[string, string | undefined]> = [
-      [`SoM mark ${step.som_trace?.mark_id ?? ""}`, step.som_trace?.annotated_image_path],
-      ["Screenshot", step.screenshot_path]
+    const images: Array<[string, string | undefined, string | undefined]> = [
+      [`SoM mark ${step.som_trace?.mark_id ?? ""}`, step.som_trace?.annotated_image_path, step.som_trace?.annotated_image_sha256],
+      ["Screenshot", step.screenshot_path, step.screenshot_sha256]
     ];
-    return images.flatMap(([label, path]) => {
+    return images.flatMap(([label, path, digest]) => {
       if (!path) return [];
-      const uri = screenshotData(path);
+      const uri = screenshotData(path, digest, directory);
       if (!uri) return [];
       const caption = escapeHtml(`${label} · ${step.step_id}`);
       return [`<figure><img src="${escapeHtml(uri)}" alt="${caption}" loading="lazy"><figcaption>${caption}<br>${escapeHtml(path)}</figcaption></figure>`];
@@ -243,7 +258,7 @@ function renderRunHtml(view: RunView, embed: boolean): string {
   const { run, locks, eligible, flowIds, sections } = view;
   const { overall_verdict: verdict, triage } = run;
   const badges = flowIds.map(id => `<span class="flow">Same-Flow ID <b>${escapeHtml(id)}</b></span>`).join("");
-  const figures = screenshotFigures(run, embed);
+  const figures = screenshotFigures(run, embed, view.evidenceDir);
   return `<details class="run" ${filterAttributes(verdict, triage.category)}>
   <summary><span class="run-name"><b>${escapeHtml(run.scenario_id)} · v${escapeHtml(String(run.scenario_version))}</b><small>${escapeHtml(run.run_id)} · ${escapeHtml(run.attempt_id)}</small></span>
   <span class="pill ${escapeHtml(verdict)}">${escapeHtml(verdict)}</span><span class="triage">${escapeHtml(triage.category)}</span></summary>
@@ -291,7 +306,7 @@ ${generatedAt ? `<p class="timestamp">Generated <time>${escapeHtml(generatedAt)}
 
 export function generateReportBundle(input: ReportBundleInput): ReportBundleOutput {
   const orderedRuns = [...input.runs].sort(newestFirst);
-  const runs = orderedRuns.map(runView);
+  const runs = orderedRuns.map(run => runView(run, input.embed_screenshots_as_data_uri ? input.evidenceDirectory?.(run) : undefined));
   const byRun = new Map(runs.map(view => [view.run, view]));
   const coverage = collectCoverage(input.all_known_scenarios, orderedRuns);
   const coverageData = coverageTable(coverage, byRun);
@@ -313,7 +328,7 @@ export function generateReportBundle(input: ReportBundleInput): ReportBundleOutp
     ["Incomplete", summary.incomplete], ["Not run", summary.not_run], ["Release gate eligible", summary.release_gate_eligible_count],
     ["Open bugs", summary.open_bugs], ["Testability debt", summary.testability_debt_count]
   ];
-  const lockFailures = currentRuns.filter(view => view.locks.length > 0 || (view.run.overall_verdict === "PASS" && !view.eligible)).length;
+  const lockFailures = currentRuns.filter(view => !view.eligible).length;
   const lockStatus = lockFailures ? "Attention required" : currentRuns.length ? "Checks verified" : "No run evidence";
   const lockDetail = `${lockFailures} of ${currentRuns.length} latest recorded attempts have incomplete or inconsistent gate evidence. ${summary.not_run} scenario versions are NOT_RUN.`;
   const generatedAt = input.generated_at ?? orderedRuns[0]?.finished_at ?? orderedRuns[0]?.started_at;

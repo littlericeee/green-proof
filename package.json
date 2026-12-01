@@ -1,11 +1,11 @@
 {
   "name": "green-proof",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Tamper-proof, evidence-correlated E2E QA governance harness, Set-of-Mark complex-UI fallback, and SQLite/FTS5 pitfall ledger for complex Web applications.",
   "license": "MIT",
   "type": "module",
   "engines": {
-    "node": ">=22.5.0"
+    "node": ">=22.13.0"
   },
   "bin": {
     "green-proof": "./dist/src/cli.js"
@@ -29,7 +29,7 @@
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test:unit": "node --no-warnings --test \"dist/tests/unit/**/*.test.js\"",
-    "test:e2e": "playwright test",
+    "test:e2e": "playwright test --config tests/playwright.config.ts",
     "test": "npm run build && npm run test:unit && npm run test:e2e",
     "cli": "node --no-warnings dist/src/cli.js"
   },

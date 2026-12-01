@@ -13,7 +13,12 @@ function isWriteAllowed(method: string, urlPath: string, allowedWrites: string[]
   });
 }
 
-export async function installOriginGuard(context: BrowserContext, page: Page, targetOrigin: string, allowedWrites: string[], blockedRequests: string[]) {
+export async function installOriginGuard(context: BrowserContext, page: Page, targetOrigin: string, allowedWrites: string[], blockedRequests: string[], hasActiveWriteIntent: () => boolean = () => false) {
+  await context.routeWebSocket("**/*", socket => {
+    const url = new URL(socket.url());
+    blockedRequests.push("WS " + url.origin + url.pathname);
+    socket.close();
+  });
   // Playwright routes only the first request in a redirect chain. Inspect
   // redirect responses before Chromium issues the next request.
   const protectedPages = new Map<Page, Promise<void>>();
@@ -32,7 +37,7 @@ export async function installOriginGuard(context: BrowserContext, page: Page, ta
           const write = !["GET", "HEAD", "OPTIONS"].includes(method);
           const preservesWrite = write && status !== 303 && !(method === "POST" && [301, 302].includes(status));
           blocked = !next || ((event.resourceType === "Document" || preservesWrite) && next.origin !== targetOrigin)
-            || (preservesWrite && !isWriteAllowed(method, next.pathname, allowedWrites));
+            || (preservesWrite && (!hasActiveWriteIntent() || !isWriteAllowed(method, next.pathname, allowedWrites)));
           if (blocked) blockedRequests.push(`${method} ${next ? next.origin + next.pathname : "(invalid redirect)"}`);
         }
         const { requestId } = event;
@@ -52,7 +57,7 @@ export async function installOriginGuard(context: BrowserContext, page: Page, ta
     const method = req.method().toUpperCase();
     const url = new URL(req.url());
     const write = !["GET", "HEAD", "OPTIONS"].includes(method);
-    if ((write && (url.origin !== targetOrigin || !isWriteAllowed(method, url.pathname, allowedWrites)))
+    if ((write && (!hasActiveWriteIntent() || url.origin !== targetOrigin || !isWriteAllowed(method, url.pathname, allowedWrites)))
         || (req.isNavigationRequest() && url.origin !== targetOrigin)) {
       blockedRequests.push(`${method} ${url.origin}${url.pathname}`);
       await route.abort("blockedbyclient");
@@ -65,6 +70,11 @@ export async function installOriginGuard(context: BrowserContext, page: Page, ta
         await route.abort("blockedbyclient");
         return;
       }
+    }
+    if (write && !hasActiveWriteIntent()) {
+      blockedRequests.push(method + " " + url.origin + url.pathname);
+      await route.abort("blockedbyclient");
+      return;
     }
     await route.continue();
   });

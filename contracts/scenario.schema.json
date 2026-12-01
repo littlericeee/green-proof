@@ -64,6 +64,19 @@
         "type": "object",
         "additionalProperties": false,
         "required": ["step_id", "action", "must_use_ui"],
+        "allOf": [
+          {
+            "if": { "properties": { "action": { "const": "expand_node" } } },
+            "then": { "properties": { "control_id": {} }, "required": ["control_id"] }
+          },
+          {
+            "if": { "required": ["wait_signal"], "properties": { "wait_signal": { "type": "object", "properties": { "kind": { "const": "aria_not_busy" } } } } },
+            "then": { "anyOf": [
+              { "properties": { "control_id": {} }, "required": ["control_id"] },
+              { "properties": { "wait_signal": { "type": "object", "properties": { "control_id": {} }, "required": ["control_id"] } } }
+            ] }
+          }
+        ],
         "properties": {
           "step_id": { "type": "string", "pattern": "^S[0-9]{2,4}$" },
           "action": {

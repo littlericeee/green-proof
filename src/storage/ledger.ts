@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { hostname } from "node:os";
 import {
   closeSync,
   existsSync,
@@ -17,6 +18,7 @@ import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import {
   canonicalJson,
   computeControlMapDigest,
+  computeRunPlanDigest,
   computeScenarioDigest,
   resolveContractsDir,
   sha256Hex,
@@ -37,10 +39,10 @@ import type {
   WriteIntentRecord
 } from "../types.js";
 import {
-  ContractError, PolicyError, PRD_REFERENCE, type ImportPrdOptions, type PrdDocumentSummary, type PrdReadResult,
+  ContractError, PolicyError, PRD_REFERENCE, unresolvedIntentStatuses, type ImportPrdOptions, type PrdDocumentSummary, type PrdReadResult,
   type PrdSearchHit, type PrdSearchResult, type PrdSectionOutline, type ReadPrdOptions, type SearchPrdOptions
 } from "../types.js";
-import { canPromoteRepairProposal, validateAndApplyLocatorRepair, verifyRepairEvidence } from "../policy/verifier.js";
+import { canPromoteRepairProposal, evaluateRunVerdict, validateAndApplyLocatorRepair, verifyRepairEvidence } from "../policy/verifier.js";
 import { parsePrdSource, validatePrdModuleId } from "../prd/store.js";
 import { validateWorkspaceId } from "./identifiers.js";
 
@@ -60,7 +62,7 @@ export interface PitfallQueryOptions {
   increment_hits?: boolean;
 }
 
-export function atomicWriteText(targetPath: string, content: string): void {
+export function atomicWriteFile(targetPath: string, content: string | Buffer): void {
   const directory = dirname(targetPath);
   mkdirSync(directory, { recursive: true });
   const temp = join(directory, `.${basename(targetPath)}.${randomUUID()}.tmp`);
@@ -78,6 +80,10 @@ export function atomicWriteText(targetPath: string, content: string): void {
     unlinkSync(temp);
     throw error;
   }
+}
+
+export function atomicWriteText(targetPath: string, content: string): void {
+  atomicWriteFile(targetPath, content);
 }
 
 function jsonArtifact(data: unknown): string {
@@ -131,31 +137,43 @@ function literalFtsQuery(query: string): string {
 }
 
 function isUnreconciled(intent: WriteIntentRecord): boolean {
-  return intent.status === "pending" || intent.status === "submit_outcome_unknown";
+  return unresolvedIntentStatuses.includes(intent.status);
 }
 
 function mergeIntent(previous: WriteIntentRecord | undefined, next: WriteIntentRecord): WriteIntentRecord {
   if (!previous) return next;
-  if (previous.step_id !== next.step_id || previous.record_key !== next.record_key
+  if (previous.step_id !== next.step_id || (previous.record_key != null && next.record_key != null && previous.record_key !== next.record_key)
+      || previous.run_marker !== next.run_marker
       || previous.created_at !== next.created_at) {
     throw new Error(`Write intent identity changed: ${next.intent_id}`);
   }
+  if (previous.record_key != null && next.record_key == null) next = { ...next, record_key: previous.record_key };
+  if (previous.cleanup_status === "cleaned") return previous;
   if (previous.status === next.status) {
     const previousTime = Date.parse(previous.updated_at ?? previous.created_at);
     const nextTime = Date.parse(next.updated_at ?? next.created_at);
     return nextTime >= previousTime ? next : previous;
   }
-  if (previous.status === "pending") return next;
-  const previousReconciled = previous.status === "reconciled_exists" || previous.status === "reconciled_absent";
-  const nextReconciled = next.status === "reconciled_exists" || next.status === "reconciled_absent";
-  return !previousReconciled && nextReconciled ? next : previous;
+  if (previous.status === "pending" || (previous.status === "submit_outcome_unknown" && next.status.startsWith("reconciled_"))) return next;
+  if (previous.status === "committed_pending_cleanup" && ((next.status === "committed" && next.cleanup_status === "cleaned") ||
+      ["submit_outcome_unknown", "reconciled_absent", "reconciled_cleaned", "reconciled_exists_pending_cleanup"].includes(next.status))) return next;
+  if (["reconciled_exists", "reconciled_exists_pending_cleanup", "committed"].includes(previous.status) &&
+      ["reconciled_cleaned", "reconciled_exists_pending_cleanup", "committed_pending_cleanup"].includes(next.status)) return next;
+  return previous;
 }
 
-type RunAuthMeta = { authMode: "none" | "account_alias" | "external_storage_state"; authAlias?: string };
+type RunAuthMeta = { authMode: "none" | "account_alias" | "external_storage_state"; authAlias?: string; fingerprint?: string };
+
+function liveOwner(row: Record<string, unknown>) {
+  if (row.host !== hostname()) return Date.now() - Date.parse(String(row.heartbeat_at)) < 120_000;
+  try { process.kill(Number(row.pid), 0); return true; }
+  catch (error) { return (error as NodeJS.ErrnoException).code !== "ESRCH"; }
+}
 
 export class WorkspaceLedger {
   readonly workspacePath: string;
   private readonly db: DatabaseSync;
+  private readonly owner = randomUUID();
 
   constructor(workspacePath: string) {
     this.workspacePath = resolveWorkspace(workspacePath);
@@ -181,6 +199,11 @@ export class WorkspaceLedger {
           auth_mode TEXT, auth_alias TEXT
         );
         CREATE TABLE IF NOT EXISTS claimed_plans (plan_id TEXT PRIMARY KEY, run_id TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS active_runs (
+          run_id TEXT PRIMARY KEY, plan_id TEXT NOT NULL, target_origin TEXT NOT NULL, run_marker TEXT NOT NULL,
+          pid INTEGER NOT NULL, host TEXT NOT NULL, owner TEXT NOT NULL, started_at TEXT NOT NULL, heartbeat_at TEXT NOT NULL,
+          activity TEXT NOT NULL, write_capable INTEGER NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS write_intents (
           run_id TEXT NOT NULL, intent_id TEXT NOT NULL, status TEXT NOT NULL, json TEXT NOT NULL,
           PRIMARY KEY (run_id, intent_id)
@@ -212,14 +235,53 @@ export class WorkspaceLedger {
       `));
       this.transaction(() => {
         const columns = this.db.prepare("PRAGMA table_info(plan_snapshots)").all().map(column => column.name);
-        for (const name of ["auth_mode", "auth_alias"]) {
+        for (const name of ["auth_mode", "auth_alias", "auth_fingerprint", "effective_run_marker"]) {
           if (!columns.includes(name)) this.db.exec(`ALTER TABLE plan_snapshots ADD COLUMN ${name} TEXT`);
+        }
+        if (!columns.includes("cleanup_required")) {
+          this.db.exec("ALTER TABLE plan_snapshots ADD COLUMN cleanup_required INTEGER");
+          this.migrateCleanupObligations();
         }
       });
       this.flushArtifacts();
     } catch (error) {
       this.db.close();
       throw error;
+    }
+  }
+
+  private migrateCleanupObligations(): void {
+    for (const run of this.listRuns()) {
+      const snapshot = this.getRunSnapshot(run);
+      if (!snapshot) continue;
+      const sealed = this.getVerifiedSealedScenario(run.scenario_id, run.scenario_version);
+      const required = sealed?.cleanup.required ?? run.cleanup_result.required;
+      this.db.prepare("UPDATE plan_snapshots SET cleanup_required = ? WHERE run_id = ?").run(Number(required), run.run_id);
+      const intents = this.getWriteIntents(run.run_id);
+      for (const intent of intents) {
+        intent.run_marker = snapshot.plan.run_marker;
+        // Older writers used the marker as a placeholder even for server-assigned keys.
+        if (intent.record_key === intent.run_marker) {
+          delete intent.record_key;
+          if (intent.status === "reconciled_absent") {
+            intent.status = "submit_outcome_unknown";
+            intent.reconciliation_note = "Legacy absence used a marker as a business key";
+          }
+        }
+        if (required && intent.cleanup_status !== "cleaned" && !(run.cleanup_result.executed && run.cleanup_result.status === "PASS")) {
+          if (intent.status === "committed") intent.status = "committed_pending_cleanup";
+          if (intent.status === "reconciled_exists") intent.status = "reconciled_exists_pending_cleanup";
+        }
+        this.db.prepare("UPDATE write_intents SET status = ?, json = ? WHERE run_id = ? AND intent_id = ?")
+          .run(intent.status, JSON.stringify(intent), run.run_id, intent.intent_id);
+      }
+      if (intents.length) {
+        if (run.overall_verdict === "PASS" && intents.some(isUnreconciled)) {
+          run.overall_verdict = "BLOCKED";
+          run.release_gate_eligible = false;
+        }
+        this.storeRun({ ...run, write_intents: intents });
+      }
     }
   }
 
@@ -397,10 +459,57 @@ export class WorkspaceLedger {
   }
 
   getRunSnapshot(run: RunRecordContract) {
-    const row = this.db.prepare("SELECT json, auth_mode, auth_alias FROM plan_snapshots WHERE run_id = ? AND plan_id = ? AND digest = ?")
+    const row = this.db.prepare("SELECT * FROM plan_snapshots WHERE run_id = ? AND plan_id = ? AND digest = ?")
       .get(run.run_id, run.plan_id, run.plan_sha256);
     if (!row) return undefined;
-    return { plan: JSON.parse(row.json as string) as RunPlanContract, authMode: row.auth_mode, authAlias: row.auth_alias };
+    return { plan: JSON.parse(row.json as string) as RunPlanContract, authMode: row.auth_mode, authAlias: row.auth_alias,
+      fingerprint: row.auth_fingerprint, effectiveMarker: row.effective_run_marker as string | null,
+      cleanupRequired: row.cleanup_required == null ? undefined : !!row.cleanup_required };
+  }
+
+  workspaceFile(file: string): string {
+    const subpath = relative(this.workspacePath, resolve(file));
+    if (!subpath || isAbsolute(subpath) || subpath === ".." || subpath.startsWith(".." + sep)) {
+      throw new PolicyError("Output must be inside the external workspace");
+    }
+    return this.managedPath(...subpath.split(sep));
+  }
+
+  evidenceDirectory(run: RunRecordContract): string | undefined {
+    const plan = this.getPlanSnapshot(run);
+    if (plan && computeRunPlanDigest(plan) === run.plan_sha256) {
+      assertPathSegment(run.run_id);
+      return this.workspaceFile(resolve(this.workspacePath, plan.evidence_dir, run.run_id));
+    }
+  }
+
+  private acquireOwnership(runId: string, plan: RunPlanContract, marker: string, activity: "execute" | "reconcile") {
+    const origin = new URL(plan.target.base_url).origin;
+    const writeCapable = Number(activity === "reconcile" || plan.authorization.scope_mode !== "readonly_session");
+    const locks = this.db.prepare(`SELECT * FROM active_runs WHERE run_id = ?
+      OR (? = 1 AND write_capable = 1 AND target_origin = ? AND run_marker = ?)`).all(runId, writeCapable, origin, marker);
+    for (const lock of locks) {
+      if (liveOwner(lock)) throw new PolicyError("Active run already owns this run or target marker");
+      this.db.prepare("DELETE FROM active_runs WHERE run_id = ?").run(lock.run_id!);
+    }
+    const now = new Date().toISOString();
+    this.db.prepare(`INSERT INTO active_runs
+      (run_id, plan_id, target_origin, run_marker, pid, host, owner, started_at, heartbeat_at, activity, write_capable)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(runId, plan.plan_id, origin, marker, process.pid, hostname(), this.owner, now, now, activity, writeCapable);
+  }
+
+  beginReconciliation(runId: string, plan: RunPlanContract, marker: string): void {
+    this.transaction(() => this.acquireOwnership(runId, plan, marker, "reconcile"));
+  }
+
+  heartbeat(runId: string): void {
+    this.db.prepare("UPDATE active_runs SET heartbeat_at = ? WHERE run_id = ? AND owner = ?")
+      .run(new Date().toISOString(), runId, this.owner);
+  }
+
+  releaseRun(runId: string): void {
+    this.db.prepare("DELETE FROM active_runs WHERE run_id = ? AND owner = ?").run(runId, this.owner);
   }
 
   private newEvidencePath(directory: string, runId: string): string {
@@ -423,12 +532,22 @@ export class WorkspaceLedger {
 
   beginRun(record: RunRecordContract, plan: RunPlanContract, authMeta: RunAuthMeta = { authMode: "none" }): string {
     validateForStorage("run-record", record);
+    validateForStorage("run-plan", plan);
+    if (record.phase !== "executing" || record.release_gate_eligible || record.overall_verdict !== "INCOMPLETE" ||
+        record.scenario_id !== plan.scenario_ref.scenario_id || record.scenario_version !== plan.scenario_ref.version ||
+        record.scenario_sha256 !== plan.scenario_ref.scenario_sha256 || record.map_id !== plan.map_ref.map_id ||
+        record.map_version !== plan.map_ref.version || record.map_sha256 !== plan.map_ref.map_sha256) {
+      throw new PolicyError("Initial run record disagrees with the admitted plan");
+    }
     const evidence = this.transaction(() => {
-      if (this.listUnreconciledWriteIntents().length) throw new PolicyError("Unreconciled write intents block new runs");
       const directory = this.newEvidencePath(plan.evidence_dir, record.run_id);
-      const sandbox = plan.mode === "sandbox" && plan.authorization.scope_mode === "sandbox_fixed";
+      const target = new URL(plan.target.base_url);
+      const sandbox = plan.mode === "sandbox" && plan.authorization.scope_mode === "sandbox_fixed" &&
+        /^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?(?:[/?#]|$)/i.test(plan.target.base_url) &&
+        ["localhost", "127.0.0.1", "[::1]"].includes(target.hostname);
       const stored = this.getRunPlan(plan.plan_id);
-      if ((!sandbox || stored) && (!stored || canonicalJson(stored) !== canonicalJson(plan))) {
+      if (!plan.authorization.approved || record.plan_id !== plan.plan_id || record.plan_sha256 !== computeRunPlanDigest(plan) ||
+          ((!sandbox || stored) && (!stored?.authorization.approved || canonicalJson(stored) !== canonicalJson(plan)))) {
         throw new PolicyError("Approved plan does not match the current ledger authorization");
       }
       if (plan.authorization.expires_at && Date.parse(plan.authorization.expires_at) <= Date.now()) {
@@ -439,17 +558,35 @@ export class WorkspaceLedger {
           .run(plan.plan_id, record.run_id);
         if (!claim.changes) throw new PolicyError("Per-run plan already claimed");
       }
-      this.db.prepare("INSERT INTO plan_snapshots (run_id, plan_id, digest, json, auth_mode, auth_alias) VALUES (?, ?, ?, ?, ?, ?)")
+      const scenario = this.getVerifiedSealedScenario(plan.scenario_ref.scenario_id, plan.scenario_ref.version);
+      if (!scenario?.sealed || scenario.sealed.scenario_sha256 !== plan.scenario_ref.scenario_sha256) throw new PolicyError("Missing sealed scenario");
+      if (record.cleanup_result.required !== scenario.cleanup.required || record.coverage_mode !== scenario.coverage_mode) {
+        throw new PolicyError("Initial run record disagrees with sealed scenario policy");
+      }
+      const marker = plan.authorization.scope_mode === "sandbox_fixed" ? plan.run_marker.slice(0, 27) + "-" + randomUUID() : plan.run_marker;
+      for (const intent of this.listUnreconciledWriteIntents()) {
+        const lock = this.db.prepare("SELECT * FROM active_runs WHERE run_id = ?").get(intent.run_id);
+        if (!lock || lock.activity !== "execute" || !liveOwner(lock) || intent.status === "submit_outcome_unknown" || intent.status === "reconciled_exists_pending_cleanup" ||
+            intent.cleanup_status === "failed") throw new PolicyError("Unreconciled write intents block new runs");
+      }
+      this.acquireOwnership(record.run_id, plan, marker, "execute");
+      record.run_marker = marker;
+      this.db.prepare(`INSERT INTO plan_snapshots
+        (run_id, plan_id, digest, json, auth_mode, auth_alias, auth_fingerprint, effective_run_marker, cleanup_required)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
         .run(record.run_id, plan.plan_id, record.plan_sha256, JSON.stringify(plan), authMeta.authMode,
-          authMeta.authMode === "account_alias" ? authMeta.authAlias ?? plan.account_alias : null);
+          authMeta.authMode === "account_alias" ? authMeta.authAlias ?? plan.account_alias : null,
+          authMeta.fingerprint ?? null, marker, Number(scenario.cleanup.required));
       this.storeRun(record);
       mkdirSync(dirname(directory), { recursive: true });
       if (realpathSync(dirname(directory)) !== dirname(directory)) throw new PolicyError("Evidence directory changed");
       mkdirSync(directory);
       return directory;
     });
-    this.flushArtifacts(`runs/${record.run_id}/run.json`);
-    this.refreshWorkspaceSummary();
+    try {
+      this.flushArtifacts(`runs/${record.run_id}/run.json`);
+      this.refreshWorkspaceSummary();
+    } catch (error) { this.releaseRun(record.run_id); throw error; }
     return evidence;
   }
 
@@ -508,9 +645,9 @@ export class WorkspaceLedger {
 
   listUnreconciledWriteIntents(): LedgerWriteIntent[] {
     const rows = this.db.prepare(`
-      SELECT run_id, json FROM write_intents WHERE status IN ('pending', 'submit_outcome_unknown')
+      SELECT run_id, json FROM write_intents WHERE status IN (?, ?, ?, ?)
       ORDER BY run_id, rowid
-    `).all();
+    `).all(...unresolvedIntentStatuses);
     return rows.map((row) => ({ ...JSON.parse(row.json as string) as WriteIntentRecord, run_id: row.run_id as string }));
   }
 
@@ -536,6 +673,7 @@ export class WorkspaceLedger {
           prior.started_at !== record.started_at || (prior.phase === "finalized" && canonicalJson(prior) !== canonicalJson(next)))) {
         throw new PolicyError(`Cannot overwrite run history: ${record.run_id}`);
       }
+      this.checkScenarioEvidence(next);
       this.storeRun(next);
       const storeDebt = this.db.prepare(`
         INSERT INTO testability_debt (debt_id, run_id, json) VALUES (?, ?, ?)
@@ -548,6 +686,22 @@ export class WorkspaceLedger {
     });
     this.flushArtifacts(`runs/${record.run_id}/run.json`);
     this.refreshWorkspaceSummary();
+  }
+
+  private checkScenarioEvidence(run: RunRecordContract, repairEvidence = false): void {
+    const scenario = this.getVerifiedSealedScenario(run.scenario_id, run.scenario_version);
+    if (!scenario?.sealed || scenario.sealed.scenario_sha256 !== run.scenario_sha256 ||
+        scenario.coverage_mode !== run.coverage_mode || scenario.cleanup.required !== run.cleanup_result.required) {
+      throw new PolicyError("Run evidence disagrees with the sealed scenario");
+    }
+    if (run.overall_verdict !== "PASS" && !repairEvidence) return;
+    const verdict = evaluateRunVerdict({ scenario, steps: run.steps, assertions: run.assertions,
+      cleanupResult: run.cleanup_result, writeIntents: run.write_intents, sameFlowVars: run.same_flow_vars,
+      unauthorizedWritesDetected: run.tamper_checks.unauthorized_writes_detected });
+    if (verdict.overall_verdict !== run.overall_verdict ||
+        (repairEvidence && verdict.triage.category !== run.triage.category)) {
+      throw new PolicyError("Run verdict disagrees with sealed scenario evidence");
+    }
   }
 
   getRunRecord(runId: string): RunRecordContract | undefined {
@@ -587,7 +741,13 @@ export class WorkspaceLedger {
       const map = this.repairCandidate(proposal);
       const ids = action.kind === "verify" ? [action.positive, action.negative] : proposal.verification?.evidence_runs;
       if (ids?.length !== 2) throw new PolicyError("Two verified evidence runs are required");
-      const verification = verifyRepairEvidence(proposal, map, this.getRunRecord(ids[0]!), this.getRunRecord(ids[1]!));
+      const positive = this.getRunRecord(ids[0]!);
+      const negative = this.getRunRecord(ids[1]!);
+      const verification = verifyRepairEvidence(proposal, map, positive, negative);
+      for (const run of [positive!, negative!]) {
+        if (!validateContract("run-record", run).valid) throw new PolicyError("Invalid repair evidence record");
+        this.checkScenarioEvidence(run, true);
+      }
       if (action.kind === "promote") {
         const gate = canPromoteRepairProposal(proposal);
         if (!gate.allowed) throw new PolicyError(gate.reasons.join("; "));

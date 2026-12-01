@@ -3,7 +3,7 @@ import {
   computeControlMapDigest,
   validateContract
 } from "../contracts/validator.js";
-import { EXIT_CODES, PolicyError } from "../types.js";
+import { EXIT_CODES, PolicyError, unresolvedIntentStatuses } from "../types.js";
 import type {
   AssertionResultRecord,
   AssertionSpec,
@@ -187,7 +187,7 @@ export function evaluateRunVerdict(params: EvaluateRunVerdictParams): RunVerdict
   }
 
   const unresolvedIntents = writeIntents.filter((intent) =>
-    intent.status === "submit_outcome_unknown" || intent.status === "pending");
+    unresolvedIntentStatuses.includes(intent.status));
   for (const intent of unresolvedIntents) {
     details.push(`Unreconciled write intent ${intent.intent_id} (${intent.status})`);
   }
@@ -281,7 +281,7 @@ const forbiddenRepairKeys = new Set([
   "cleanup", "scenario_patch", "must_use_ui"
 ]);
 
-function findForbiddenKey(payload: unknown, seen = new WeakSet<object>()): string | undefined {
+export function findForbiddenKey(payload: unknown, seen = new WeakSet<object>()): string | undefined {
   if (payload === null || typeof payload !== "object" || seen.has(payload)) return undefined;
   seen.add(payload);
   for (const [key, value] of Object.entries(payload)) {

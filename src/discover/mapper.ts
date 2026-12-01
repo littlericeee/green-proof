@@ -47,7 +47,6 @@ export async function discoverControlMap(options: DiscoverMapOptions): Promise<D
     try {
       const page = await context.newPage();
       await installOriginGuard(context, page, start.origin, [], result.blocked_requests);
-      await context.routeWebSocket("**/*", socket => socket.close());
       const queue = [start.href];
       const scheduled = new Set(queue);
       const visited = new Set<string>();

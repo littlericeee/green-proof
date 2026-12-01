@@ -58,21 +58,23 @@ test.describe("Green Proof · RuleForge Condition Tree E2E Proof", () => {
       });
       ledger.saveRunPlan(plan);
 
-      const rec = await executeApprovedPlan({
-        ledger,
-        plan,
-        scenario,
-        controlMap: map,
-        runId: "RUN-E2E-HEALTHY",
-        browser
-      });
+      const execute = (runId: string) => executeApprovedPlan({ ledger, plan, scenario, controlMap: map, runId, browser });
+      const [rec, concurrent] = await Promise.all([execute("RUN-E2E-HEALTHY"), execute("RUN-E2E-CONCURRENT")]);
+      const repeat = await execute("RUN-E2E-REPEAT");
+      expect(new Set([rec.run_marker, concurrent.run_marker, repeat.run_marker]).size).toBe(3);
+      for (const run of [rec, concurrent, repeat]) {
+        expect(run.overall_verdict).toBe("PASS");
+        expect(ledger.getRunSnapshot(run)?.effectiveMarker).toBe(run.run_marker);
+        expect(run.write_intents[0]).toMatchObject({ step_id: "setup:rule_builder.seed_draft_rule",
+          record_key: "rule-" + run.run_marker, run_marker: run.run_marker, cleanup_status: "cleaned" });
+      }
 
       expect(rec.overall_verdict).toBe("PASS");
       expect(rec.release_gate_eligible).toBe(true);
       expect(rec.triage.category).toBe("none");
       expect(rec.model_calls_count).toBe(0);
       expect(rec.cleanup_result.status).toBe("PASS");
-      expect(srv.getRule("rule-E2E-HEALTHY-01")).toBeUndefined();
+      expect(srv.getRule("rule-" + rec.run_marker)).toBeUndefined();
     } finally {
       ledger.close();
       await srv.close();
@@ -284,7 +286,7 @@ test.describe("Green Proof · RuleForge Condition Tree E2E Proof", () => {
 
       expect(rec.overall_verdict).toBe("BLOCKED");
       expect(rec.release_gate_eligible).toBe(false);
-      expect(ledger.listUnreconciledWriteIntents().length).toBe(1);
+      expect(ledger.listUnreconciledWriteIntents().map(i => i.status)).toEqual(["committed_pending_cleanup", "submit_outcome_unknown"]);
 
       const recon = await reconcileRunWriteIntents({
         ledger,
@@ -293,11 +295,11 @@ test.describe("Green Proof · RuleForge Condition Tree E2E Proof", () => {
         cleanupRecipeId: "rule_builder.cleanup_rule"
       });
 
-      expect(recon.reconciled[0]?.status).toBe("reconciled_exists");
+      expect(recon.reconciled[0]?.status).toBe("reconciled_cleaned");
       expect(recon.cleanup_executed).toBe(true);
       expect(recon.cleanup_ok).toBe(true);
       expect(ledger.listUnreconciledWriteIntents().length).toBe(0);
-      expect(srv.getRule("rule-E2E-CRASH-01")).toBeUndefined();
+      expect(srv.getRule("rule-" + rec.run_marker)).toBeUndefined();
     } finally {
       ledger.close();
       await srv.close();
@@ -446,7 +448,7 @@ test.describe("Green Proof · RuleForge Condition Tree E2E Proof", () => {
       expect(res.report.splits.holdout.repair_drift_recovery_rate).toBe(1);
       expect(res.report.splits.holdout.repair_drift_plus_bug_catch_rate).toBe(1);
       expect(res.report.splits.holdout.deterministic_model_calls_avg).toBe(0);
-      expect(res.report.splits.holdout.som_model_calls_avg).toBeGreaterThan(0);
+      expect(res.report.splits.holdout.som_model_calls_avg).toBe(0);
 
       expect(fs.existsSync(res.report_html_path)).toBe(true);
       const html = fs.readFileSync(res.report_html_path, "utf8");

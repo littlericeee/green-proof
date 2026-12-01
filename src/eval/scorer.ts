@@ -104,7 +104,7 @@ function releaseGate(samples: Samples, holdout: EvalSplitMetrics, allRuns: EvalR
   checks.push(
     {
       name: "zero_false_pass",
-      passed: holdout.false_pass_count === 0,
+      passed: negativeCount > 0 && holdout.false_pass_count === 0,
       detail: `${holdout.false_pass_count} false PASS verdicts across ${negativeCount} negative holdout samples.`
     },
     {

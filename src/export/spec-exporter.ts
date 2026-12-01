@@ -66,7 +66,7 @@ function bindingsSource(controls: ControlBinding[], map: ControlMapContract) {
 
 function setupSource(pre: PreconditionRecipe) {
   if (pre.recipe_id !== "rule_builder.seed_draft_rule") return todo("precondition", pre.recipe_id);
-  const id = typeof pre.params.ruleId === "string" ? literal(pre.params.ruleId) : '"rule-" + runMarker';
+  const id = literal(typeof pre.params.ruleId === "string" ? pre.params.ruleId : "rule") + ' + "-" + runMarker';
   return `const response = await request.post(\`\${API_BASE_URL}/api/fixtures/seed\`, { data: { ruleId: ${id}, runMarker }, maxRedirects: 0 });
 expect(response.ok(), "Seed failed").toBe(true);
 const seed = await response.json();
@@ -107,11 +107,15 @@ await page.goto(target.href, { waitUntil: "domcontentloaded", timeout: remaining
 await page.waitForFunction(el => el.isConnected && el.getAttribute("aria-busy") === "false" && !(el as HTMLSelectElement).disabled,
   await locator.elementHandle({ timeout: remaining() }), { timeout: remaining() });`;
       }
+      if (signal?.expected_text !== undefined) {
+        action += `\n{ ${loc}\nawait expect(locator).toContainText(${literal(signal.expected_text)}, { timeout: remaining() }); }`;
+      }
       break;
   }
   const execute = `await network.step(${step.timeout_ms ?? 8000}, ${literal(step.watch_id)}, ${!!step.is_write_action}, ${literal(waitFor)}, async (remaining) => {\n${indent(action)}\n});`;
   return testStep(step.step_id + " " + step.action, step.is_write_action ?
-    "writeOutcomeUnknown = true;\n" + execute + "\nwriteOutcomeUnknown = false;" : execute);
+    "writeOutcomeUnknown = true;\ninWriteStep = true;\ntry {\n" + indent(execute) +
+    "\n} finally { inWriteStep = false; }\nwriteOutcomeUnknown = false;" : execute);
 }
 
 function backendSource(a: AssertionSpec): string {
@@ -126,6 +130,8 @@ expect(response.ok(), "Rule readback failed").toBe(true);
 const rule = await response.json();
 const condition = rule.conditions.find((c: Vars) => c.conditionId === sameFlowKey);
 expect(condition, "Same-flow condition missing in backend readback").toBeDefined();
+expect(rule.ruleId).toBe(ruleId);
+if (condition.runMarker !== undefined) expect(condition.runMarker).toBe(runMarker);
 const data = { ...condition, ruleId: rule.ruleId, ruleVersion: rule.version };`;
       break;
     case "rule_builder.probe_by_marker":
@@ -133,10 +139,15 @@ const data = { ...condition, ruleId: rule.ruleId, ruleVersion: rule.version };`;
         + `const ruleId = requireKey(${params.ruleId != null ? literal(params.ruleId) : "getPathValue(runtimeVars, \"seed.ruleId\") ?? runtimeVars.rule_id"}, "rule_id");
 const response = await request.get(\`\${API_BASE_URL}/api/rules/\${encodeURIComponent(ruleId)}\`, { maxRedirects: 0 });
 let data: Vars = { exists: false, matched_conditions: [] };
-if (response.status() !== 404) {
+expect(response.ok(), "No same-flow marker record").toBe(true);
+if (response.ok()) {
   expect(response.ok(), "Marker probe failed").toBe(true);
   const rule = await response.json();
-  const matched = rule.conditions.filter((c: Vars) => c.runMarker === runMarker && !String(c.conditionId ?? "").startsWith("cond-seed-"));
+  const matched = rule.conditions.filter((c: Vars) => c.runMarker === runMarker && !String(c.conditionId ?? "").startsWith("cond-seed-") &&
+    (c.conditionId === sameFlowKey || sameFlowKey === runMarker || sameFlowKey === ruleId));
+  expect(rule.ruleId).toBe(ruleId);
+  if (rule.runMarker !== undefined) expect(rule.runMarker).toBe(runMarker);
+  expect(matched.length).toBeGreaterThan(0);
   data = { exists: matched.length > 0, matched_conditions: matched, ruleVersion: rule.version };
 }`;
       break;
@@ -167,7 +178,7 @@ function assertionSource(a: AssertionSpec): string {
   if (a.channel === "backend") body = backendSource(a);
   else if (a.channel === "ui") {
     const loc = `const locator = resolveControlLocator(page, ${literal(a.control_id)}, ${literal(a.node_id)});`;
-    body = a.comparator === "exists" ? loc + `\nawait expect(locator.first()).${a.expected ? "toBeVisible" : "toBeHidden"}();` :
+    body = a.comparator === "exists" ? loc + `\nexpect((await locator.filter({ visible: true }).count()) > 0).toBe(${Boolean(a.expected)});` :
       loc + `\nawait expect(locator).toBeVisible();
 await expect.poll(async () => compareExpected(${literal(a.comparator)}, ${literal(a.expected)}, (await locator.innerText()).trim())).toBe(true);`;
   } else {
@@ -291,17 +302,19 @@ try {\n${indent(actions)}\n} catch (err) {
     'test.use({ serviceWorkers: "block" });',
     ...(storage ? [`test.use({ storageState: ${sideEffects ? "" : "process.env.GREEN_PROOF_STORAGE_STATE ?? "}${literal(storage)} });`] : []),
     "", locatorHelpers, "", bindingsSource(controls, map), "", networkHelpers, "", originGuardHelpers, "",
-    `test(${literal(scenario.title)}, async ({ page, request }) => {`,
+    `test(${literal(scenario.title)}, async ({ page }) => {`,
     `  test.setTimeout(${totalTimeoutMs});`,
     '  const targetUrl = new URL(configuredBaseUrl);',
     '  if (!["http:", "https:"].includes(targetUrl.protocol) || targetUrl.origin !== APPROVED_ORIGIN) throw new Error("BASE_URL outside approved origin");',
     ...(sideEffects ? [String.raw`  if ((targetUrl.pathname.replace(/\/+$/, "") || "/") !== APPROVED_BASE_PATH) throw new Error("BASE_URL outside approved base path");`] : []),
     ...(plan?.authorization.expires_at ? [`  if (Date.now() >= ${Date.parse(plan.authorization.expires_at)}) throw new Error("RunPlan authorization expired");`] : []),
+    '  const request = page.context().request;',
     '  const blockedRequests: string[] = [];',
-    `  await installOriginGuard(page.context(), page, APPROVED_ORIGIN, ${literal(sideEffects ? plan!.allowed_writes : [])}, blockedRequests);`,
+    '  let writeOutcomeUnknown = false;',
+    '  let inWriteStep = false;',
+    `  await installOriginGuard(page.context(), page, APPROVED_ORIGIN, ${literal(sideEffects ? plan!.allowed_writes : [])}, blockedRequests, () => inWriteStep);`,
     '  const prefix = (process.env.GREEN_PROOF_RUN_MARKER ?? "gp-export").replace(/[^a-zA-Z0-9_-]/g, "-").slice(0, 51) || "gp-export";',
     '  const runMarker = prefix + "-" + randomUUID().slice(0, 12);',
-    '  let writeOutcomeUnknown = false;',
     '  const runtimeVars: Vars = Object.assign(Object.create(null), { run_marker: runMarker });',
     '  const sameFlowVars: Vars = Object.create(null);',
     `  const network = observeNetwork(page, ${literal(scenario.network_watches ?? [])}, runtimeVars, sameFlowVars);`,

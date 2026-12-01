@@ -619,6 +619,14 @@ export async function startRuleBuilderServer(options: {
         return;
       }
 
+      if (method === "GET" && pathname === "/api/rules" && urlObj.searchParams.has("runMarker")) {
+        const runMarker = urlObj.searchParams.get("runMarker");
+        const records = [...store.values()].filter(rule => rule.runMarker === runMarker)
+          .map(rule => ({ ruleId: rule.ruleId, runMarker }));
+        sendJson(res, 200, { runMarker, records });
+        return;
+      }
+
       const childrenMatch = pathname.match(/^\/api\/rules\/([^/]+)\/nodes\/([^/]+)\/children$/);
       if (method === "GET" && childrenMatch) {
         const ruleId = decodeURIComponent(childrenMatch[1]!);

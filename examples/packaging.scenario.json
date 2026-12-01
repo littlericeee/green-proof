@@ -1,0 +1,13 @@
+{
+  "contract_version": "1.0.0",
+  "scenario_id": "PACK_SMOKE",
+  "version": 1,
+  "title": "Open the synthetic status page",
+  "business_intent": "Check the status label",
+  "coverage_mode": "ui",
+  "route": "/status",
+  "preconditions": [],
+  "sut_steps": [{ "step_id": "S01", "action": "navigate", "url_path": "/status", "must_use_ui": true }],
+  "assertions": [{ "assertion_id": "A01", "channel": "ui", "mandatory": true, "control_id": "status", "comparator": "exists", "expected": true }],
+  "cleanup": { "required": false }
+}

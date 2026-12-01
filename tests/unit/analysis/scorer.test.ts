@@ -60,15 +60,16 @@ test("a crash in either split requires confirmed submission, successful cleanup 
   for (const split of ["dev", "holdout"] as const) {
     const crash = { ...sample("crash", "should_reconcile", "BLOCKED", 5), split, variant: "crash_after_submit" as const };
     const evidence = { reconciled_exists: true, cleanup_ok: true, confirmed_absent: true };
-    assert.equal(score([healthy, crash]).release_gate.passed, false);
+    assert.equal(score([healthy, negative, crash]).release_gate.passed, false);
     for (const field of Object.keys(evidence)) {
-      assert.equal(score([healthy, { ...crash, reconciliation: { ...evidence, [field]: false } }]).release_gate.passed, false);
+      assert.equal(score([healthy, negative, { ...crash, reconciliation: { ...evidence, [field]: false } }]).release_gate.passed, false);
     }
-    assert.equal(score([healthy, { ...crash, reconciliation: evidence }]).release_gate.passed, true);
+    assert.equal(score([healthy, negative, { ...crash, reconciliation: evidence }]).release_gate.passed, true);
   }
 });
 
 test("rejects all-blocked gaming, missing holdout, absent tamper, and failed repair", () => {
+  assert.equal(score([healthy]).release_gate.checks.find(c => c.name === "zero_false_pass")?.passed, false);
   const blocked = score([healthy, negative].map(entry => ({
     ...entry, run: makeRun({ overall_verdict: "BLOCKED" })
   })));

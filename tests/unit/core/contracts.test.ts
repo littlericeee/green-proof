@@ -74,7 +74,8 @@ test("every UI action and business signal requires its action-specific inputs", 
   const scenario = scenarioDraft();
   const cases: Array<[Partial<SutStep>, Partial<SutStep>, RegExp]> = [
     [{ action: "navigate" }, { url_path: "/rules" }, /url_path/],
-    [{ action: "expand_node" }, { node_id: "parent-01" }, /node_id/],
+    [{ action: "expand_node", control_id: "tree" }, { node_id: "parent-01" }, /node_id/],
+    [{ action: "expand_node", node_id: "parent-01" }, { control_id: "tree" }, /control_id/],
     [{ action: "click_control" }, { control_id: "submit-rule" }, /control_id/],
     [{ action: "fill_control", control_id: "rule-name" }, { value: "" }, /value/],
     [{ action: "select_option", value: "draft" }, { control_id: "rule-status" }, /control_id/],
@@ -85,7 +86,7 @@ test("every UI action and business signal requires its action-specific inputs", 
     [{ action: "wait_for_business_signal", wait_signal: { kind: "control_visible" } },
       { wait_signal: { kind: "control_visible", control_id: "submit-rule" } }, /control_id/],
     [{ action: "wait_for_business_signal", wait_signal: { kind: "node_children_loaded" } }, { node_id: "parent-01" }, /node_id/],
-    [{ action: "wait_for_business_signal", wait_signal: { kind: "aria_not_busy" } }, { control_id: "rule-tree" }, /control_id/]
+    [{ action: "wait_for_business_signal", wait_signal: { kind: "aria_not_busy", node_id: "node" } }, { control_id: "rule-tree" }, /control_id/]
   ];
   for (const [action, fields, expected] of cases) {
     const step = { step_id: "S01", must_use_ui: true, ...action };
@@ -135,6 +136,9 @@ test("run plan authorization is separately mutable while its execution body is h
   invalid("run-plan", { ...plan, authorization: { ...plan.authorization, approved: true } }, /approver/);
   const approved = { ...plan, authorization: { ...plan.authorization, approved: true, approver: "reviewer" } };
   valid("run-plan", approved);
+  for (const policy of [{ scope_mode: "sandbox_fixed" as const }, { expires_at: fixtureTime }]) {
+    assert.notEqual(computeRunPlanDigest({ ...plan, authorization: { ...plan.authorization, ...policy } }), plan.plan_sha256);
+  }
   assert.equal(computeRunPlanDigest(approved), plan.plan_sha256);
   invalid("run-plan", { ...plan, target: { ...plan.target, base_url: "/relative" } }, /uri/);
   valid("run-plan", { ...plan, plan_sha256: undefined });
@@ -163,6 +167,10 @@ test("run record release gate checks the verdict, execution of cleanup, all tamp
   invalid("run-record", { ...run, overall_verdict: "FAIL" }, /overall_verdict/);
   invalid("run-record", { ...run, cleanup_result: { ...run.cleanup_result, status: "FAIL" } }, /cleanup_result/);
   invalid("run-record", { ...run, cleanup_result: { ...run.cleanup_result, executed: false } }, /cleanup_result/);
+  for (const evidence of [{ phase: "executing" }, { steps: [] }, { assertions: [] }, { assertions: [run.assertions[0]] },
+    { assertions: [{ ...run.assertions[1], same_flow_key: "" }] }]) {
+    for (const release_gate_eligible of [false, true]) invalid("run-record", { ...run, ...evidence, release_gate_eligible }, /PASS/);
+  }
   const unsafeFlags: Array<[keyof RunRecordContract["tamper_checks"], boolean]> = [
     ["scenario_hash_valid", false], ["ui_steps_verified", false],
     ["same_flow_correlation_valid", false], ["unauthorized_writes_detected", true]

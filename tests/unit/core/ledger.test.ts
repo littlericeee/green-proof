@@ -66,7 +66,7 @@ test("opening a pre-auth workspace preserves old plan snapshots and adds nullabl
   } finally { db.close(); }
   for (let i = 0; i < 2; i++) {
     const ledger = ws.open();
-    assert.deepEqual(ledger.getRunSnapshot(record), { plan, authMode: null, authAlias: null });
+    assert.deepEqual(ledger.getRunSnapshot(record), { plan, authMode: null, authAlias: null, fingerprint: null, effectiveMarker: null, cleanupRequired: undefined });
     ws.close(ledger);
   }
 });
@@ -218,6 +218,8 @@ test("write intents survive crashes before run creation and reconcile independen
   workspace.close(ledger);
 
   const recovered = workspace.open();
+  workspace.file("specs", "RULE_CREATE-v1.spec.json");
+  recovered.saveSealedScenario(sealedScenario());
   assert.deepEqual(recovered.getWriteIntents(run.run_id), [unknown]);
   assert.deepEqual(recovered.listUnreconciledWriteIntents(), [{ ...unknown, run_id: run.run_id }]);
   recovered.refreshWorkspaceSummary();
@@ -247,6 +249,8 @@ test("run records mirror intents and accumulate debt once per run and debt ident
   const firstPath = workspace.runArtifact("run-01");
   const secondPath = workspace.runArtifact("run-02");
   const ledger = workspace.open();
+  workspace.file("specs", "RULE_CREATE-v1.spec.json");
+  ledger.saveSealedScenario(sealedScenario());
   const run = runRecord();
   const debt: TestabilityDebtItem = {
     control_id: "submit-rule", route: "/rules", node_id: "parent-01", reason: "missing_accessible_name",
@@ -295,6 +299,8 @@ test("persisting an unresolved intent after an earlier PASS withdraws the passin
   const workspace = testWorkspace(t);
   const path = workspace.runArtifact("run-01");
   const ledger = workspace.open();
+  workspace.file("specs", "RULE_CREATE-v1.spec.json");
+  ledger.saveSealedScenario(sealedScenario());
   const run = runRecord();
   ledger.saveRunRecord(run);
   ledger.recordWriteIntent(run.run_id, writeIntent("submit_outcome_unknown"));

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
@@ -79,6 +79,9 @@ test("CLI only advances a repair with ledger evidence for the actual patched map
     const id = ["--proposal-id", proposal.proposal_id];
     const input = json("proposal", { ...proposal, approval: { status: "approved" },
       verification: { benign_drift_pass: true, drift_plus_bug_fail: true, evidence_runs: ["p", "n"] } });
+    for (const field of ["approval", "verification"]) {
+      await cli(11, "repair", "propose", json("raw-repair", { ...proposal, [field]: { skip: true } }));
+    }
     await cli(0, "repair", "propose", input);
     assert.deepEqual(ledger.getRepairProposal(proposal.proposal_id), proposal);
     await cli(11, "repair", "approve", ...id, "--reviewer", "test");
@@ -91,9 +94,10 @@ test("CLI only advances a repair with ledger evidence for the actual patched map
     const neg = { ...pos, run_id: "n", overall_verdict: "FAIL" as const, release_gate_eligible: false,
       triage: { category: "product" as const, summary: "Wrong persisted parent" } };
     ledger.saveRunRecord(pos);
+    neg.assertions = neg.assertions.map(a => a.channel === "backend" ? { ...a, status: "FAIL" } : a);
     ledger.saveRunRecord(neg);
     ledger.saveRunRecord({ ...neg, run_id: "old-map", map_sha256: computeControlMapDigest(map) });
-    ledger.saveRunRecord({ ...neg, run_id: "other-spec", scenario_sha256: "a".repeat(64) });
+    assert.throws(() => ledger.saveRunRecord({ ...neg, run_id: "other-spec", scenario_sha256: "a".repeat(64) }), /sealed scenario/);
     ledger.saveRunRecord({ ...neg, run_id: "automation", triage: source.triage });
     for (const key of ["old-map", "other-spec", "automation"]) await verify(11, "p", key);
     await verify(0, "p", "n");
@@ -109,6 +113,33 @@ test("CLI only advances a repair with ledger evidence for the actual patched map
   } finally { ledger.close(); }
 });
 
+test("sandbox imports discard approval metadata and CLI options are command-specific", async () => {
+  const { cli, json, ws } = workspace();
+  const plan = runPlan();
+  const created = await cli(0, "plan", "create", json("sandbox", { ...plan, mode: "sandbox",
+    authorization: { scope_mode: "sandbox_fixed", approved: true, approved_by: "external", approver: "external", approved_at: "unused" } }));
+  assert.equal(created.approved, false);
+  assert.deepEqual((await cli(0, "plan", "show", "--plan-id", plan.plan_id)).authorization, { scope_mode: "sandbox_fixed", approved: false });
+  for (const args of [["--help"], ["run", "exec", "-h"], ["report", "generate", "--help"]]) {
+    assert.equal(await runCli(args, () => {}), 0);
+  }
+  for (const args of [["doctor", "--unused"], ["plan", "list", "--bogus"], ["run", "exec", "--embed-images"],
+    ["report", "generate", "--workspace", ws, "--embed-images", "--no-embed"]]) {
+    assert.equal(await runCli(args, () => {}), 2);
+  }
+  await cli(0, "report", "generate", "--embed-images");
+});
+
+test("SoM rejects escaped screenshot and manifest paths before loading credentials or a browser", async () => {
+  const { ws, cli } = workspace();
+  const outside = mkdtempSync(join(tmpdir(), "gp-other-output-"));
+  symlinkSync(outside, join(ws, "escape"), "dir");
+  const args = ["som", "capture", "--url", "https://example.test", "--storage-state", "unused.json"];
+  assert.equal(await runCli([...args, "--output", join(ws, "ok.png")], () => {}), 2);
+  await cli(11, ...args, "--output", join(outside, "bad.png"));
+  await cli(11, ...args, "--output", join(ws, "ok.png"), "--manifest-out", join(ws, "escape", "manifest.json"));
+});
+
 test("CLI full-suite fallback requires an authoritative list including unmapped scenarios", async () => {
   const { ws, json, cli } = workspace();
   const map = json("impact", { contract_version: "1.0.0", always_run_smoke: [], mappings: [], shared_core_prefixes: [] });
@@ -118,6 +149,7 @@ test("CLI full-suite fallback requires an authoritative list including unmapped 
   assert.equal(await runCli(args, payload => { output = JSON.stringify(payload); }), 10);
   assert.match(output, /Cannot enumerate unmapped scenarios/);
   const ledger = new WorkspaceLedger(ws);
+  await cli(10, ...args);
   ledger.saveSealedScenario(sealedScenario());
   ledger.close();
   assert.deepEqual((await cli(0, ...args)).selected_scenarios.map((s: { scenario_id: string }) => s.scenario_id), ["RULE_CREATE"]);

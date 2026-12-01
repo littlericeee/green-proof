@@ -50,16 +50,16 @@ export GREEN_PROOF_WORKSPACE=/path/to/external-workspace
    - Obtain explicit user approval, then record: `green-proof plan approve --workspace <ws> --plan-id <PLAN-ID> --approver <name> --plan-sha256 <SHA256>`.
 5. **Execute & correlate**:
    - Query active pitfalls before writing/repairing bindings: `green-proof pitfall query --workspace <ws> --route <route> --q "<keywords>"`.
-   - Execute: `green-proof run exec --workspace <ws> --plan-id <PLAN-ID> --run-id <RUN-ID>` (pass `--use-account-auth` or a matching `--auth-alias <plan.account_alias>` for authenticated real plans; `--storage-state` is restricted to `sandbox_fixed` / `readonly_session`; pass `--proposal-id <REP-ID>` to test a candidate locator repair before promotion).
+   - Execute: `green-proof run exec --workspace <ws> --plan-id <PLAN-ID> --run-id <RUN-ID>` (verifies SQLite `digest` columns before setup; enforces WebSocket blocking on read-only runs; pass `--use-account-auth` or a matching `--auth-alias <plan.account_alias>` for authenticated real plans; `--storage-state` is restricted to `sandbox_fixed` / `readonly_session`; pass `--proposal-id <REP-ID>` to test a candidate locator repair before promotion).
    - For legacy icon-only UI inspection outside a run, capture numbered overlays (read-only guarded): `green-proof som capture --url <URL> --output <png> --manifest-out <json> [--workspace <ws> --auth-alias <alias>]`.
-   - If a write step crashes mid-flight, reconcile first: `green-proof run reconcile --workspace <ws> --run-id <RUN-ID> --probe-recipe <readonly-probe> --cleanup-recipe <cleanup-recipe> [--use-account-auth | --auth-alias <alias>]`.
+   - If a write step crashes mid-flight, reconcile first: `green-proof run reconcile --workspace <ws> --run-id <RUN-ID> --probe-recipe <readonly-probe> --cleanup-recipe <cleanup-recipe> [--use-account-auth | --auth-alias <alias>]` (authenticated runs require matching credentials for reconciliation and reject anonymous fallback).
 6. **Triage & controlled repair**:
    - `product`: record in Bug ledger; locator repair is FORBIDDEN.
    - `environment`: fix target environment; do not touch locators.
    - `automation`: submit a locator-only proposal (`green-proof repair propose --workspace <ws> <proposal.json>`), run positive + negative candidate runs (`run exec --proposal-id <REP-ID>`), bind verified evidence (`green-proof repair verify --workspace <ws> --proposal-id <REP-ID> --positive-run <POS-RUN> --negative-run <NEG-RUN>`), obtain review approval (`green-proof repair approve --workspace <ws> --proposal-id <REP-ID> --reviewer <name>`), then promote (`green-proof repair promote --workspace <ws> --proposal-id <REP-ID>`).
 7. **Export, select, report & benchmark**:
-   - Export a verified sealed scenario into a standalone zero-`green-proof`-dependency Playwright test (pass `--plan-id <PLAN-ID>` whenever the scenario includes preconditions, UI writes, or cleanup):
-     `green-proof spec export --workspace <ws> --scenario-id <id> --map-id <id> [--plan-id <PLAN-ID>] [--strict-deterministic] --out <file.spec.ts>`
+   - Export a verified sealed scenario into a standalone zero-`green-proof`-dependency Playwright test (write-capable scenarios require `--plan-id <PLAN-ID>` for an approved `sandbox_fixed` plan and pin origin, base path, and storage-state path; execute single-use `per_run` plans via `green-proof run exec`):
+     `green-proof spec export --workspace <ws> --scenario-id <id> --map-id <id> [--plan-id <SANDBOX-PLAN-ID>] [--strict-deterministic] --out <file.spec.ts>`
    - Diff-aware selection in a code repo: `green-proof select --repo <dir> --base main --head HEAD --impact-map <impact.json> --workspace <ws>`.
    - Generate canonical Markdown, single-file offline HTML report, Bug index, and Testability Debt handoff: `green-proof report generate --workspace <ws>`.
    - Run the offline RuleForge Condition Tree benchmark: `green-proof eval run --workspace <ws>`.

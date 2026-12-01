@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Ajv2020, type ValidateFunction } from "ajv/dist/2020.js";
 import addFormats from "ajv-formats";
-import { ContractError } from "../types.js";
+import { ContractError, unresolvedIntentStatuses } from "../types.js";
 import type {
   ControlMapContract,
   LocatorSpec,
@@ -61,7 +61,8 @@ export function computeControlMapDigest(map: ControlMapContract): string {
 
 export function computeRunPlanDigest(plan: RunPlanContract): string {
   const { plan_sha256, authorization, ...body } = plan;
-  return sha256Hex(canonicalJson(body));
+  const { approved, approver, approved_by, approved_at, ...policy } = authorization as typeof authorization & { approved_by?: string };
+  return sha256Hex(canonicalJson({ ...body, authorization: policy }));
 }
 
 export function sealScenario(scenario: ScenarioContract, sealedAt = new Date().toISOString()): ScenarioContract {
@@ -98,6 +99,7 @@ function checkStep(step: SutStep, errors: string[]): void {
       requireField("url_path", nonempty(step.url_path));
       break;
     case "expand_node":
+      requireField("control_id", nonempty(step.control_id));
       requireField("node_id", nonempty(step.node_id));
       break;
     case "fill_control":
@@ -111,6 +113,7 @@ function checkStep(step: SutStep, errors: string[]): void {
       break;
     case "wait_for_business_signal": {
       const signal = step.wait_signal;
+      if (signal?.expected_text !== undefined) requireField("control_id for expected_text", nonempty(signal.control_id ?? step.control_id));
       switch (signal?.kind) {
         case undefined:
         case "response_watch":
@@ -123,8 +126,7 @@ function checkStep(step: SutStep, errors: string[]): void {
           requireField("node_id", nonempty(signal.node_id ?? step.node_id));
           break;
         case "aria_not_busy":
-          requireField("control_id or node_id", nonempty(signal.control_id ?? step.control_id)
-            || nonempty(signal.node_id ?? step.node_id));
+          requireField("control_id", nonempty(signal.control_id ?? step.control_id));
           break;
       }
       break;
@@ -232,7 +234,17 @@ function checkPitfall(pitfall: PitfallContract, errors: string[]): void {
 }
 
 function checkRunRecord(record: RunRecordContract, errors: string[]): void {
-  if (!record.release_gate_eligible) return;
+  if (!record.release_gate_eligible && record.overall_verdict !== "PASS") return;
+  if (record.phase !== "finalized" || !record.steps.length || !record.assertions.length ||
+      record.steps.some(step => !step.must_use_ui_verified || step.status !== "PASS") ||
+      record.assertions.some(a => a.mandatory && a.status !== "PASS")) {
+    errors.push("PASS requires finalized, verified steps and passing mandatory assertions");
+  }
+  const mandatoryBackend = record.assertions.filter(a => a.mandatory && a.channel === "backend");
+  if (record.coverage_mode === "fullstack" && (!mandatoryBackend.length || mandatoryBackend.some(a =>
+      a.status !== "PASS" || !a.same_flow_key?.trim()))) {
+    errors.push("Fullstack PASS requires a passing mandatory backend assertion and same_flow_key");
+  }
   if (record.overall_verdict !== "PASS") errors.push("Release gate requires overall_verdict PASS");
   const cleanup = record.cleanup_result;
   if (cleanup.required && (!cleanup.executed || cleanup.status !== "PASS")) {
@@ -244,7 +256,7 @@ function checkRunRecord(record: RunRecordContract, errors: string[]): void {
     errors.push("Release gate requires all tamper_checks to pass and no unauthorized writes");
   }
   if (record.write_intents.some((intent) =>
-    intent.status === "pending" || intent.status === "submit_outcome_unknown")) {
+    unresolvedIntentStatuses.includes(intent.status))) {
     errors.push("Release gate requires all write_intents to be reconciled");
   }
 }

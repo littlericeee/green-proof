@@ -60,11 +60,12 @@
       "items": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["intent_id", "step_id", "record_key", "status", "created_at"],
+        "required": ["intent_id", "step_id", "status", "created_at"],
         "properties": {
           "intent_id": { "type": "string" },
           "step_id": { "type": "string" },
-          "record_key": { "type": "string" },
+          "run_marker": { "type": "string" },
+          "record_key": { "type": ["string", "null"] },
           "status": {
             "type": "string",
             "enum": [
@@ -72,7 +73,10 @@
               "committed",
               "submit_outcome_unknown",
               "reconciled_exists",
-              "reconciled_absent"
+              "reconciled_absent",
+              "committed_pending_cleanup",
+              "reconciled_exists_pending_cleanup",
+              "reconciled_cleaned"
             ]
           },
           "created_at": { "$ref": "common.schema.json#/$defs/isoDateTime" },

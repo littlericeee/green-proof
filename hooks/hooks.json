@@ -22,7 +22,7 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "Bash|Write|Edit",
+        "matcher": "Bash|Write|Edit|MultiEdit|NotebookEdit|write_file|edit_file|replace_file_content|run_command|shell|exec_command|shell_command|multi_replace_file_content|create_file",
         "hooks": [
           {
             "type": "command",
@@ -33,7 +33,7 @@
     ],
     "PostToolUse": [
       {
-        "matcher": "Bash|Write|Edit",
+        "matcher": "Bash|Write|Edit|MultiEdit|NotebookEdit|write_file|edit_file|replace_file_content|run_command|shell|exec_command|shell_command|multi_replace_file_content|create_file",
         "hooks": [
           {
             "type": "command",

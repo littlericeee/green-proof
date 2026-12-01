@@ -27,7 +27,7 @@ Pass an auth profile into read-only discovery, Set-of-Mark capture, approved exe
 
 - `--auth-alias <alias>` (loads `<workspace>/auth/<alias>.json` directly in memory without TOCTOU re-open; on `run exec` and `run reconcile`, MUST match `plan.account_alias`)
 - `--storage-state <path>` (loads a validated external Playwright `storageState` JSON; on `run exec` / `run reconcile`, allowed only for `sandbox_fixed` or `readonly_session` plans)
-- `--use-account-auth` (`run exec` and `run reconcile` — loads `<workspace>/auth/<plan.account_alias>.json` for both browser UI and same-origin HTTP recipes)
+- `--use-account-auth` (`run exec` and `run reconcile` — loads `<workspace>/auth/<plan.account_alias>.json` for both browser UI and same-origin HTTP recipes, excluding cross-site partitioned cookies; authenticated crashed runs refuse anonymous reconciliation)
 
 ---
 
@@ -80,27 +80,29 @@ What `map discover` classifies automatically:
 Once a `Scenario` is sealed and verified with a registered `ControlMap`, export a **zero-LLM, zero-`green-proof`-runtime-dependency** Playwright Test file that runs directly under `npx playwright test` in any CI pipeline:
 
 ```bash
-# Write-capable scenario export (requires an approved matching --plan-id)
+# Write-capable scenario export (requires an approved repeatable sandbox_fixed --plan-id;
+# single-use per_run write plans must execute via `green-proof run exec`)
 green-proof spec export --workspace <ws> \
   --scenario-id SCEN-RULE-ADD-001 --map-id map-rule-builder \
-  --plan-id PLAN-RULE-001 \
+  --plan-id PLAN-RULE-SANDBOX-001 \
   --out /path/to/repo/tests/e2e/rule-add.spec.ts
 
 # Strict CI export (blocks export with exit 11 if any referenced control still relies on Tier-3 SoM)
 green-proof spec export --workspace <ws> \
   --scenario-id SCEN-RULE-ADD-001 --map-id map-rule-builder \
-  --plan-id PLAN-RULE-001 --strict-deterministic \
+  --plan-id PLAN-RULE-SANDBOX-001 --strict-deterministic \
   --out /path/to/repo/tests/e2e/rule-add.spec.ts
 
 # Read-only scenario export (--plan-id optional; generated spec enforces strict read-only guard)
 green-proof spec export --workspace <ws> \
-  --scenario-id SCEN-READONLY-001 --map-id map-public \
-  --base-url https://demo.playwright.dev \
-  --out /path/to/repo/tests/e2e/readonly-check.spec.ts
+  --scenario-id SCEN-PWDOCS-NAV-001 --map-id map-playwright-docs \
+  --base-url https://playwright.dev \
+  --strict-deterministic \
+  --out /path/to/repo/tests/e2e/playwright-docs-nav.spec.ts
 ```
 
 Guarantees of exported `.spec.ts` files:
 - Verifies both the JSON seal and the independent SQLite `digest` columns for `Scenario` and `ControlMap` before writing anything (`TAMPERED_SPEC` blocks export with exit code `11`).
-- Write-capable exports bind `APPROVED_ORIGIN`, `allowed_writes`, `allowed_recipes`, and `cleanup_authorized` from the approved `RunPlan`, generate a per-attempt UUID `runMarker`, preserve records for reconciliation if a write outcome is unknown, keep optional (`mandatory: false`) assertions non-fatal, and compute an explicit `test.setTimeout(...)` budget.
+- Write-capable exports require an approved `sandbox_fixed` `RunPlan`, lock `APPROVED_ORIGIN` AND the normalized base path prefix, pin any supplied `--storage-state` path directly (disallowing runtime env substitution on write exports), enforce `allowed_writes` / `allowed_recipes` / `cleanup_authorized`, fail the test if any unauthorized request or navigation is intercepted, generate a per-attempt UUID `runMarker`, preserve records for reconciliation if a write outcome is unknown, keep optional (`mandatory: false`) assertions non-fatal, and compute an explicit `test.setTimeout(...)` budget.
 - Custom non-builtin recipes fail closed (`throw new Error("Implement ...")`) rather than silently passing.
-- Optional `--storage-state <path>` binds only the session file path via `process.env.GREEN_PROOF_STORAGE_STATE` and never embeds raw cookies or tokens.
+- Read-only exports may bind `--storage-state <path>` via `process.env.GREEN_PROOF_STORAGE_STATE` and never embed raw cookies or tokens.

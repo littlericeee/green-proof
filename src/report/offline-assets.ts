@@ -39,7 +39,7 @@ button:focus-visible, summary:focus-visible { outline: 2px solid #266cb7; outlin
 table { width: 100%; border-collapse: collapse; font-size: .86rem; text-align: left; }
 th, td { padding: .55rem .67rem; border-bottom: 1px solid var(--border); vertical-align: top; }
 th { background: #e8efe9; color: #304c43; white-space: nowrap; font-weight: 700; }
-td { min-width: 5.5rem; white-space: pre-wrap; overflow-wrap: break-word; }
+td { min-width: 5.5rem; white-space: pre-wrap; overflow-wrap: anywhere; }
 td:nth-child(even) { background: #f8faf7; }
 tr:last-child td { border-bottom: 0; }
 .compare td:nth-child(5), .compare td:nth-child(6) { min-width: 9rem; }

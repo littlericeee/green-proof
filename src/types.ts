@@ -296,16 +296,19 @@ export interface RunPlanContract {
   };
 }
 
+export type WriteIntentStatus = "pending" | "committed" | "submit_outcome_unknown" | "committed_pending_cleanup"
+  | "reconciled_exists_pending_cleanup" | "reconciled_exists" | "reconciled_absent" | "reconciled_cleaned";
+
+export const unresolvedIntentStatuses: readonly WriteIntentStatus[] = [
+  "pending", "submit_outcome_unknown", "committed_pending_cleanup", "reconciled_exists_pending_cleanup"
+];
+
 export interface WriteIntentRecord {
   intent_id: string;
   step_id: string;
-  record_key: string;
-  status:
-    | "pending"
-    | "committed"
-    | "submit_outcome_unknown"
-    | "reconciled_exists"
-    | "reconciled_absent";
+  record_key?: string | null;
+  run_marker?: string;
+  status: WriteIntentStatus;
   created_at: string;
   updated_at?: string;
   reconciliation_note?: string;
@@ -664,6 +667,7 @@ export interface ReportBundleInput {
   bugs: BugRecord[];
   testability_debt: TestabilityDebtLedgerEntry[];
   repair_proposals?: RepairProposalContract[];
+  evidenceDirectory?: (run: RunRecordContract) => string | undefined;
   embed_screenshots_as_data_uri?: boolean;
 }
 

@@ -12,68 +12,86 @@
   },
   "commands": {
     "doctor": {
-      "summary": "Check Node >=22.5, node:sqlite FTS5, Playwright Chromium availability, and contracts integrity."
+      "options": [],
+      "summary": "Check Node >=22.13, node:sqlite FTS5, Playwright Chromium availability, and contracts integrity."
     },
     "init": {
+      "options": [],
       "summary": "Initialize an external workspace directory with SQLite + FTS5 ledger and artifact folders."
     },
     "validate": {
+      "options": ["kind"],
       "summary": "Validate a JSON contract against Draft 2020-12 JSON Schema and semantic anti-tamper invariants."
     },
     "spec": {
+      "options": {"seal":["workspace"],"verify-seal":["workspace"],"list":["workspace"],"export":["workspace","scenario-id","scenario-version","map-id","map-version","plan-id","base-url","storage-state","strict-deterministic","out"]},
       "subcommands": ["seal", "verify-seal", "list", "export"],
       "summary": "Seal and verify Scenario contracts. Write-capable standalone exports require --plan-id for an approved sandbox_fixed plan and bind the target origin, base path and any supplied storage-state path. Execute single-use per_run plans via green-proof run exec."
     },
     "map": {
+      "options": {"register":["workspace"],"list":["workspace"],"discover":["workspace","register","auth-alias","storage-state","map-id","version","build-id","max-pages","max-controls","url","out","headed"]},
       "subcommands": ["register", "list", "discover"],
       "summary": "Discover visible controls through read-only same-origin navigation. Register and list versioned ControlMap files."
     },
     "plan": {
+      "options": {"create":["workspace"],"approve":["workspace","plan-id","approver","plan-sha256"],"show":["workspace","plan-id"]},
       "subcommands": ["create", "approve", "show"],
       "summary": "Create and hash-bind an executable RunPlan; approve explicitly before write-capable runs."
     },
     "som": {
+      "options": {"capture":["workspace","url","output","container","auth-alias","storage-state","manifest-out","headed"]},
       "subcommands": ["capture"],
-      "summary": "Capture a Set-of-Mark overlay and manifest, optionally using --workspace with --auth-alias, or --storage-state."
+      "summary": "Capture a Set-of-Mark overlay and manifest, inside the required external --workspace, optionally using --auth-alias or --storage-state."
     },
     "run": {
+      "options": {"exec":["workspace","plan-id","run-id","proposal-id","use-account-auth","auth-alias","storage-state","headed","simulate-crash-after-submit"],"reconcile":["workspace","run-id","probe-recipe","cleanup-recipe","use-account-auth","auth-alias","storage-state"],"show":["workspace","run-id"]},
       "subcommands": ["exec", "reconcile", "show"],
       "summary": "Execute an approved RunPlan with optional --proposal-id. Both exec and reconcile accept --use-account-auth, a matching --auth-alias, or --storage-state for sandbox_fixed and readonly_session plans. Authenticated runs require credentials for reconciliation, including the original alias for account-authenticated runs."
     },
     "auth": {
+      "options": {"login":["workspace","alias","url","wait-url","headless","timeout-ms"],"list":["workspace"],"import":["workspace","alias"],"delete":["workspace","alias"]},
       "subcommands": ["login", "import", "list", "delete"],
       "summary": "Capture, import, list and delete workspace Playwright sessions. Output contains profile metadata only."
     },
     "prd": {
+      "options": {"import":["workspace","module","title"],"list":["workspace","module"],"read":["workspace","id","section","max-chars"],"search":["workspace","module","query","limit"]},
       "subcommands": ["import", "list", "read", "search"],
       "summary": "Import Markdown, text, HTML and DOCX requirements, list outlines, read bounded excerpts and search untrusted reference sections."
     },
     "repair": {
+      "options": {"propose":["workspace"],"verify":["workspace","proposal-id","positive-run","negative-run"],"approve":["workspace","proposal-id","reviewer"],"promote":["workspace","proposal-id"],"list":["workspace"]},
       "subcommands": ["propose", "verify", "approve", "promote", "list"],
       "summary": "Propose a locator change, verify --proposal-id with --positive-run and --negative-run, then approve with --reviewer. Promotion rechecks both evidence runs before saving the candidate map."
     },
     "pitfall": {
+      "options": {"add":["workspace"],"query":["workspace","route","control-type","signature","build","q","include-inactive","increment-hits"],"retire":["workspace","pitfall-id","reason","superseded-by"]},
       "subcommands": ["add", "query", "retire"],
       "summary": "Manage SQLite + FTS5 pitfall ledger with exact filtering, full-text recall, and staleness retirement."
     },
     "select": {
+      "options": ["repo","base","head","impact-map","workspace","all-scenarios"],
       "summary": "Select impacted scenarios from git diff. Full-suite fallback requires a sealed scenario inventory from --workspace or an explicit comma-separated --all-scenarios list."
     },
     "report": {
+      "options": {"generate":["workspace","label","embed-images","no-embed"]},
       "subcommands": ["generate"],
       "summary": "Generate canonical Markdown report, single-file offline HTML report, Bug ledger, and Testability Debt report."
     },
     "eval": {
+      "options": {"run":["workspace","headed"]},
       "subcommands": ["run"],
       "summary": "Run the offline Rule-Builder condition tree benchmark (dev + holdout, tamper checks, SoM fallback, repair verification)."
     },
     "hook": {
+      "options": ["workspace"],
       "summary": "Emit lightweight 7-event lifecycle guardrails for Codex and Claude Code."
     },
     "install-hooks": {
+      "options": ["host","scope","project-dir","dry-run","node"],
       "summary": "Install absolute-path lifecycle hooks into Codex or Claude Code configuration."
     },
     "sanitize-check": {
+      "options": ["blocklist-file"],
       "summary": "Scan target directory for secrets, intranet IPs, personal paths, and sensitive filenames."
     }
   }

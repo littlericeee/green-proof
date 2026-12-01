@@ -6,6 +6,18 @@ import { runPlan } from "./fixtures.js";
 
 const hostCookie = { name: "session", value: "synthetic", domain: "app.example.test", path: "/api" };
 
+test("a marker probe rejects a different same-flow condition and a stale run marker", async t => {
+  const plan = runPlan();
+  const id = "rule_builder.probe_by_marker";
+  plan.allowed_recipes = [id];
+  const ctx = { plan, baseUrl: plan.target.base_url, runMarker: "current", vars: { rule_id: "one" } };
+  t.mock.method(globalThis, "fetch", async () => Response.json({ ruleId: "one", version: 1,
+    conditions: [{ conditionId: "first", runMarker: "current" }, { conditionId: "second", runMarker: "previous" }] }));
+  assert.equal((await runRegisteredRecipe(id, { ...ctx, sameFlowKey: "first" })).ok, true);
+  assert.equal((await runRegisteredRecipe(id, { ...ctx, sameFlowKey: "second" })).ok, false);
+  assert.equal((await runRegisteredRecipe(id, { ...ctx, sameFlowKey: "second" }, { runMarker: "previous" })).ok, false);
+});
+
 test("HTTP cookie selection respects host, domain, path boundaries, secure and expiry", () => {
   const cookies = [hostCookie, { ...hostCookie, name: "shared", domain: ".example.test", secure: true, path: "/" },
     { ...hostCookie, expires: 0 }, { ...hostCookie, expires: 1 }, { ...hostCookie, path: "/apis" }];

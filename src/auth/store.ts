@@ -5,6 +5,7 @@ import { dirname, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import type { Readable } from "node:stream";
 import { isDeepStrictEqual } from "node:util";
+import { canonicalJson, sha256Hex } from "../contracts/validator.js";
 import type { BrowserContext } from "@playwright/test";
 import { atomicWriteJson, type WorkspaceLedger } from "../storage/ledger.js";
 import { validateWorkspaceId } from "../storage/identifiers.js";
@@ -127,6 +128,21 @@ export interface RunAuthOptions {
   authAlias?: string;
   storageStatePath?: string;
   storageState?: PlaywrightStorageState;
+}
+
+export function authFingerprint(target: string, state: PlaywrightStorageState): string | undefined {
+  const url = new URL(target);
+  const cookies = state.cookies.filter(cookie => {
+    const domain = cookie.domain.toLowerCase();
+    const matches = url.hostname === domain || (domain.startsWith(".") &&
+      (url.hostname === domain.slice(1) || url.hostname.endsWith(domain)));
+    return matches && (!cookie.secure || url.protocol === "https:") && !cookie.partitionKey &&
+      (cookie.expires == null || cookie.expires === -1 || cookie.expires * 1000 > Date.now());
+  }).map(c => canonicalJson([c.domain.toLowerCase(), c.path, c.name, c.value])).sort();
+  const origins = state.origins.filter(o => o.origin === url.origin).flatMap(o => [
+    ...o.localStorage.map(item => canonicalJson(item)), ...(o.indexedDB ?? []).map(db => canonicalJson(db))
+  ]).sort();
+  if (cookies.length || origins.length) return sha256Hex(canonicalJson([url.origin, cookies, origins]));
 }
 
 export function checkRunAuth(plan: RunPlanContract, options: RunAuthOptions): void {

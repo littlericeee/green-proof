@@ -18,6 +18,7 @@ import {
 } from "./contracts/validator.js";
 import { installHooks, resolveHookEntryScript, type HookHost, type HookScope } from "./hooks/lifecycle.js";
 import { generateReportBundle } from "./report/generator.js";
+import { findForbiddenKey } from "./policy/verifier.js";
 import { installOriginGuard } from "./runner/origin-guard.js";
 import { scanDirectoryForSanitization } from "./sanitize/scanner.js";
 import { runGitDiffSelect } from "./select/diff-selector.js";
@@ -36,7 +37,7 @@ import {
 
 function parseFlags(argv: string[]): { positional: string[]; flags: Record<string, string | boolean> } {
   const positional: string[] = [];
-  const flags: Record<string, string | boolean> = {};
+  const flags: Record<string, string | boolean> = Object.create(null);
   for (let i = 0; i < argv.length; i += 1) {
     const tok = argv[i]!;
     if (tok.startsWith("--")) {
@@ -115,6 +116,8 @@ class CliError extends Error {
 
 async function cmdDoctor(out: typeof writeOutput): Promise<number> {
   const nodeVersion = process.version;
+  const [major, minor] = process.versions.node.split(".").map(Number);
+  const nodeSupported = major! > 22 || (major === 22 && minor! >= 13);
   let fts5Ok = false;
   try {
     const db = new DatabaseSync(":memory:");
@@ -137,7 +140,8 @@ async function cmdDoctor(out: typeof writeOutput): Promise<number> {
 
   const contractsDir = resolveContractsDir();
   const payload = {
-    ok: fts5Ok && chromiumInstalled,
+    ok: nodeSupported && fts5Ok && chromiumInstalled,
+    node_supported: nodeSupported,
     node_version: nodeVersion,
     node_sqlite_fts5: fts5Ok,
     playwright_chromium_installed: chromiumInstalled,
@@ -150,10 +154,23 @@ async function cmdDoctor(out: typeof writeOutput): Promise<number> {
 
 async function main(args: string[], out: typeof writeOutput): Promise<number> {
   const cmd = args[0];
+  type Command = { summary: string; subcommands?: string[]; options: string[] | Record<string, string[]> };
+  const { commands } = readJsonFile<{commands: Record<string, Command>}>(path.join(resolveContractsDir(), "cli.json"));
+  const command = cmd && Object.hasOwn(commands, cmd) ? commands[cmd] : undefined;
+  const sub = command?.subcommands?.includes(args[1] ?? "") ? args[1] : undefined;
+  const options = Array.isArray(command?.options) ? command.options : sub ? command?.options[sub] ?? [] : [];
+  for (const flag of args.filter(arg => arg.startsWith("--") && arg !== "--help")) {
+    if (!options.includes(flag.slice(2))) throw new CliError(`Unknown option ${flag}`, EXIT_CODES.INVALID_ARGS);
+  }
+  if (command && args.some(arg => arg === "--help" || arg === "-h")) {
+    out({ command: [cmd, sub].filter(Boolean).join(" "), summary: command.summary,
+      ...(command.subcommands && !sub ? { subcommands: command.subcommands } : { options: options.map(name => "--" + name) }) });
+    return EXIT_CODES.SUCCESS;
+  }
   if (!cmd || cmd === "--help" || cmd === "-h") {
     out({
       name: "green-proof",
-      version: "0.2.0",
+      version: "0.2.1",
       commands: [
         "doctor",
         "init <workspace>",
@@ -246,7 +263,7 @@ async function main(args: string[], out: typeof writeOutput): Promise<number> {
         if (!filePath) throw new CliError("Usage: green-proof spec verify-seal --workspace <ws> <scenario.json>", EXIT_CODES.INVALID_ARGS);
         const candidate = readJsonFile<ScenarioContract>(filePath);
         const check = validateContract("scenario", candidate);
-        const stored = ledger.getSealedScenario(candidate.scenario_id, candidate.version);
+        const stored = ledger.getVerifiedSealedScenario(candidate.scenario_id, candidate.version);
         const matchesLedger = Boolean(
           stored?.sealed && candidate.sealed && stored.sealed.scenario_sha256 === candidate.sealed.scenario_sha256
         );
@@ -328,11 +345,10 @@ async function main(args: string[], out: typeof writeOutput): Promise<number> {
         if (!filePath) throw new CliError("Usage: green-proof plan create --workspace <ws> <plan.json>", EXIT_CODES.INVALID_ARGS);
         const raw = readJsonFile<RunPlanContract>(filePath);
         if (!raw?.authorization || typeof raw.authorization !== "object") throw new ContractError("Missing plan authorization");
-        if (raw.mode !== "sandbox" || raw.authorization.scope_mode !== "sandbox_fixed") {
-          raw.authorization.approved = false;
-          delete raw.authorization.approver;
-          delete raw.authorization.approved_at;
-        }
+        raw.authorization.approved = false;
+        delete raw.authorization.approver;
+        delete (raw.authorization as Record<string, unknown>).approved_by;
+        delete raw.authorization.approved_at;
         const plan: RunPlanContract = { ...raw, plan_sha256: computeRunPlanDigest(raw) };
         ledger.saveRunPlan(plan);
         out({ created: true, plan_id: plan.plan_id, plan_sha256: plan.plan_sha256, approved: plan.authorization.approved });
@@ -408,13 +424,27 @@ async function main(args: string[], out: typeof writeOutput): Promise<number> {
     checkAuthFlags(flags, false);
     const url = URL.parse(reqFlag(flags, "url"));
     if (!url || !["http:", "https:"].includes(url.protocol)) throw new PolicyError("Capture URL must use HTTP or HTTPS");
-    const outputPath = reqFlag(flags, "output");
+    const output = reqFlag(flags, "output");
+    const manifest = optionalFlag(flags, "manifest-out");
     const containerSelector = typeof flags["container"] === "string" ? flags["container"] : undefined;
     const alias = optionalFlag(flags, "auth-alias");
-    const ledger = alias ? new WorkspaceLedger(reqFlag(flags, "workspace")) : undefined;
+    const ledger = new WorkspaceLedger(reqFlag(flags, "workspace"));
     let storageState;
-    try { storageState = browserStorageState(loadSelectedState(alias, optionalFlag(flags, "storage-state"), ledger)); }
-    finally { ledger?.close(); }
+    const capturePath = (file: string) => {
+      const safe = ledger.workspaceFile(file);
+      for (let dir = path.dirname(safe); dir !== path.dirname(dir); dir = path.dirname(dir)) {
+        const git = path.join(dir, ".git");
+        if (fs.statSync(git, { throwIfNoEntry: false })?.isFile() || fs.existsSync(path.join(git, "HEAD"))) {
+          throw new PolicyError("Capture output must be outside Git repositories");
+        }
+      }
+      return safe;
+    };
+    try {
+      capturePath(output);
+      if (manifest) capturePath(manifest);
+      storageState = browserStorageState(loadSelectedState(alias, optionalFlag(flags, "storage-state"), ledger));
+    } finally { ledger.close(); }
     const { chromium } = await import("@playwright/test");
     const { captureSetOfMark } = await import("./runner/som.js");
     const browser = await chromium.launch({ headless: flags["headed"] !== true });
@@ -426,11 +456,10 @@ async function main(args: string[], out: typeof writeOutput): Promise<number> {
       const page = await context.newPage();
       const blockedRequests: string[] = [];
       await installOriginGuard(context, page, url.origin, [], blockedRequests);
-      await context.routeWebSocket("**/*", socket => socket.close());
       await page.goto(url.href, { waitUntil: "networkidle" });
-      const res = { ...await captureSetOfMark(page, { outputPath, containerSelector }), blocked_requests: blockedRequests };
-      if (typeof flags["manifest-out"] === "string") {
-        atomicWriteJson(flags["manifest-out"], res);
+      const res = { ...await captureSetOfMark(page, { outputPath: capturePath(output), validateOutputPath: capturePath, containerSelector }), blocked_requests: blockedRequests };
+      if (manifest) {
+        atomicWriteJson(capturePath(manifest), res);
       }
       out(res);
       return EXIT_CODES.SUCCESS;
@@ -525,6 +554,8 @@ async function main(args: string[], out: typeof writeOutput): Promise<number> {
         const filePath = positional[0];
         if (!filePath) throw new CliError("Usage: green-proof repair propose --workspace <ws> <proposal.json>", EXIT_CODES.INVALID_ARGS);
         const raw = readJsonFile<Record<string, unknown>>(filePath);
+        const forbidden = findForbiddenKey(raw);
+        if (forbidden) throw new PolicyError("Forbidden locator repair key: " + forbidden);
         const { verification: _verification, ...draft } = raw;
         const proposal = { ...draft, approval: { status: "proposed" } } as unknown as RepairProposalContract;
         const candidate = ledger.repairCandidate(proposal);
@@ -618,7 +649,7 @@ async function main(args: string[], out: typeof writeOutput): Promise<number> {
       impact_map: impactMap,
       all_scenario_ids: allIds ?? []
     });
-    if (res.fallback_to_full_suite && !allIds) {
+    if (res.fallback_to_full_suite && !allIds?.length) {
       throw new ContractError("Cannot enumerate unmapped scenarios for full-suite fallback. Supply --workspace or --all-scenarios.");
     }
     out(res);
@@ -629,6 +660,9 @@ async function main(args: string[], out: typeof writeOutput): Promise<number> {
     const sub = args[1];
     const { flags } = parseFlags(args.slice(2));
     if (sub !== "generate") throw new CliError("Usage: green-proof report generate --workspace <ws>", EXIT_CODES.INVALID_ARGS);
+    const embed = switchFlag(flags, "embed-images");
+    const noEmbed = switchFlag(flags, "no-embed");
+    if (embed && noEmbed) throw new CliError("Choose one screenshot embedding option", EXIT_CODES.INVALID_ARGS);
     const ws = reqFlag(flags, "workspace");
     const label = typeof flags["label"] === "string" ? flags["label"] : path.basename(path.resolve(ws));
     const ledger = new WorkspaceLedger(ws);
@@ -644,7 +678,8 @@ async function main(args: string[], out: typeof writeOutput): Promise<number> {
         bugs: ledger.listBugs(),
         testability_debt: ledger.listTestabilityDebt(),
         repair_proposals: ledger.listRepairProposals(),
-        embed_screenshots_as_data_uri: flags["no-embed"] !== true
+        evidenceDirectory: run => ledger.evidenceDirectory(run),
+        embed_screenshots_as_data_uri: !noEmbed
       });
       const mdPath = path.join(ledger.workspacePath, "reports", "report.md");
       const htmlPath = path.join(ledger.workspacePath, "reports", "report.html");

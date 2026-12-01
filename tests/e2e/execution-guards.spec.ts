@@ -35,7 +35,7 @@ function fixture(url: string, edit?: (draft: ScenarioContract, map: ControlMapCo
     network_watches: [{ watch_id: "saved", method: "POST", url_pattern: "/api/rules/.+/conditions",
       extract_vars: { condition_id: "conditionId", rule_id: "ruleId" } }],
     sut_steps: [
-      { step_id: "S01", action: "navigate", url_path: "/", must_use_ui: true },
+      { step_id: "S01", action: "navigate", url_path: "/?runMarker=${run_marker}", must_use_ui: true },
       { step_id: "S02", action: "click_control", control_id: "save", watch_id: "saved", is_write_action: true,
         must_use_ui: true, timeout_ms: 3000 }
     ],
@@ -57,20 +57,26 @@ function fixture(url: string, edit?: (draft: ScenarioContract, map: ControlMapCo
     executeApprovedPlan({ ledger, plan, scenario, controlMap: map, runId, browser }) };
 }
 
-async function app(options: { status?: number; onSubmit?: () => void; delayButton?: boolean; failFirstDelete?: boolean; bodyDelay?: number; requireCookie?: boolean } = {}) {
+async function app(options: { status?: number; onSubmit?: () => void; delayButton?: boolean; failFirstDelete?: boolean; bodyDelay?: number; requireCookie?: boolean; rotateCookie?: boolean } = {}) {
+  let storedMarker: string | null = null;
   let exists = false;
   let deletes = 0;
   const site = await serve((req, res) => {
     if (options.requireCookie && req.headers.cookie !== "member=fixture") { res.writeHead(404); res.end(); return; }
     if (req.url === "/api/fixtures/seed") { res.end(JSON.stringify({ ruleId: marker })); return; }
-    if (req.url === "/") {
+    const url = new URL(req.url!, "http://localhost");
+    if (options.rotateCookie && url.pathname.startsWith("/api/") && req.headers.cookie !== "member=fresh") {
+      res.writeHead(401); res.end(); return;
+    }
+    if (url.pathname === "/") {
       res.setHeader("content-type", "text/html");
+      if (options.rotateCookie) res.setHeader("set-cookie", "member=fresh; Path=/; HttpOnly");
       res.end(`<html><body><script>
         setTimeout(() => {
           const button = document.createElement("button");
           button.dataset.testid = "save";
           button.textContent = "Save";
-          button.onclick = () => fetch("/api/rules/draft/conditions", {method: "POST"});
+          button.onclick = () => fetch("/api/rules/draft/conditions" + location.search, {method: "POST"});
           document.body.append(button);
         }, ${options.delayButton ? 1150 : 0});
       </script></body></html>`);
@@ -79,6 +85,7 @@ async function app(options: { status?: number; onSubmit?: () => void; delayButto
     res.setHeader("content-type", "application/json");
     if (req.method === "POST") {
       exists = true;
+      storedMarker = url.searchParams.get("runMarker");
       options.onSubmit?.();
       res.writeHead(options.status ?? 201);
       res.flushHeaders();
@@ -87,9 +94,12 @@ async function app(options: { status?: number; onSubmit?: () => void; delayButto
       if (options.failFirstDelete) { options.failFirstDelete = false; res.writeHead(500); res.end("{}"); return; }
       if (req.url?.startsWith("/api/rules/" + marker + "?")) { exists = false; deletes++; }
       res.end("{}");
+    } else if (url.pathname === "/api/rules") {
+      const runMarker = url.searchParams.get("runMarker");
+      res.end(JSON.stringify({ runMarker, records: exists && storedMarker === runMarker ? [{ ruleId: marker, runMarker }] : [] }));
     } else if (req.url === "/api/rules/" + marker && exists) {
-      res.end(JSON.stringify({ ruleId: marker, version: 2, conditions: [
-        { conditionId: "old", values: {} }, { conditionId: "fresh", values: { b: 2, a: 1 }, runMarker: marker }
+      res.end(JSON.stringify({ ruleId: marker, runMarker: storedMarker, version: 2, conditions: [
+        { conditionId: "old", values: {} }, { conditionId: "fresh", values: { b: 2, a: 1 }, runMarker: storedMarker }
       ] }));
     } else {
       res.writeHead(404);
@@ -134,12 +144,12 @@ test("approved session cookies authenticate setup, UI, backend, cleanup and reco
     const normal = await executeApprovedPlan({ ...args, runId: "session-normal" });
     expect(normal.overall_verdict, normal.stop_reason).toBe("PASS");
     const crash = await executeApprovedPlan({ ...args, runId: "session-recovery", simulateCrashAfterSubmit: true });
-    expect(crash.write_intents[0]?.status).toBe("submit_outcome_unknown");
+    expect(crash.write_intents.find(i => i.step_id === "S02")?.status).toBe("submit_outcome_unknown");
     expect(site.exists()).toBe(true);
     const cliArgs = ["run", "reconcile", "--workspace", f.ledger.workspacePath, "--run-id", crash.run_id,
       "--probe-recipe", "rule_builder.probe_by_marker", "--cleanup-recipe", "rule_builder.cleanup_rule"];
     expect(await runCli(cliArgs, () => {})).toBe(11);
-    expect(f.ledger.getWriteIntents(crash.run_id)[0]?.status).toBe("submit_outcome_unknown");
+    expect(f.ledger.getWriteIntents(crash.run_id).find(i => i.step_id === "S02")?.status).toBe("submit_outcome_unknown");
     expect(site.exists()).toBe(true);
     expect(await runCli([...cliArgs, "--use-account-auth"], () => {})).toBe(0);
     expect(site.exists()).toBe(false);
@@ -184,6 +194,52 @@ test("negative status expectations distinguish HTTP 204 from 404", async ({ brow
     try { expect((await f.execute(browser)).overall_verdict).toBe(status === 404 ? "PASS" : "FAIL"); }
     finally { f.ledger.close(); await site.close(); }
   }
+});
+
+test("browser-issued cookies reach backend assertions and required cleanup", async ({ browser }) => {
+  const site = await app({ rotateCookie: true });
+  const f = fixture(site.url);
+  try {
+    const run = await f.execute(browser);
+    expect(run.overall_verdict, JSON.stringify(run.assertions)).toBe("PASS");
+    expect(site.deletes()).toBe(1);
+  } finally { f.ledger.close(); await site.close(); }
+});
+
+test("failed normal cleanup blocks admission and is retried for its captured business key", async ({ browser }) => {
+  const site = await app({ failFirstDelete: true });
+  const f = fixture(site.url);
+  try {
+    const run = await f.execute(browser);
+    expect(run.write_intents[0]).toMatchObject({ record_key: marker, run_marker: run.run_marker, status: "committed_pending_cleanup" });
+    expect((await f.execute(browser, "retry")).stop_reason).toContain("Unreconciled");
+    const result = await reconcileRunWriteIntents({ ledger: f.ledger, runId: run.run_id,
+      probeRecipeId: "rule_builder.probe_by_marker", cleanupRecipeId: "rule_builder.cleanup_rule" });
+    expect(result.reconciled[0]?.status).toBe("reconciled_cleaned");
+    expect(site.deletes()).toBe(1);
+  } finally { f.ledger.close(); await site.close(); }
+});
+
+test("an allowlisted autosave during fill has no persisted write step", async ({ browser }) => {
+  let posts = 0;
+  const site = await serve((req, res) => {
+    if (req.method === "POST") posts++;
+    res.setHeader("content-type", "text/html");
+    res.end(`<input data-testid="save" oninput="fetch('/api/rules/draft/conditions',{method:'POST'}).catch(()=>{})">`);
+  });
+  const f = fixture(site.url, draft => {
+    draft.coverage_mode = "ui";
+    draft.cleanup = { required: false };
+    draft.sut_steps[1] = { step_id: "S02", action: "fill_control", control_id: "save", value: "draft", must_use_ui: true };
+    draft.assertions = [draft.assertions[0]!];
+  });
+  try {
+    const run = await f.execute(browser);
+    expect(run.tamper_checks.unauthorized_writes_detected).toBe(true);
+    expect(run.write_intents).toEqual([]);
+    expect(run.overall_verdict).toBe("BLOCKED");
+    expect(posts).toBe(0);
+  } finally { f.ledger.close(); await site.close(); }
 });
 
 test("unresolved business signals and incomplete node scopes fail before a UI write", async ({ browser }) => {
@@ -233,7 +289,7 @@ test("read-only execution blocks WebSockets before the server receives an upgrad
   try {
     for (const scope of ["readonly_session", "sandbox_fixed"] as const) {
       f.plan.authorization.scope_mode = scope;
-      f.plan.allowed_writes = [];
+      f.plan.allowed_writes = scope === "sandbox_fixed" ? ["POST /api/save"] : [];
       f.plan.allowed_recipes = [];
       f.plan.cleanup_authorized = false;
       f.plan.plan_sha256 = computeRunPlanDigest(f.plan);
@@ -294,12 +350,17 @@ test("a real SIGKILL with a write in flight is recoverable using the persisted o
   });
   try {
     await Promise.race([submitted, closed.then(() => { throw new Error("CLI exited before submission: " + diagnostics); })]);
+    await expect(reconcileRunWriteIntents({ ledger: f.ledger, runId: "interrupted", probeRecipeId: "rule_builder.probe_by_marker" })).rejects.toThrow("Active run");
     child.kill("SIGKILL");
     expect(await closed).toBe("SIGKILL");
     const run = f.ledger.getRunRecord("interrupted")!;
     expect(run.phase).toBe("executing");
     expect(run.overall_verdict).toBe("INCOMPLETE");
     expect(run.write_intents[0]?.status).toBe("pending");
+    expect(run.write_intents[0]?.record_key).toBeUndefined();
+    const pending = await reconcileRunWriteIntents({ ledger: f.ledger, runId: run.run_id, probeRecipeId: "rule_builder.probe_by_marker" });
+    expect(pending).toMatchObject({ cleanup_required: true, cleanup_executed: false, cleanup_ok: false });
+    expect(pending.reconciled[0]).toMatchObject({ record_key: marker, status: "reconciled_exists_pending_cleanup" });
     const failedCleanup = await new Promise<{ code: number | string; output: string }>(done =>
       execFile(process.execPath, [resolve("dist/src/cli.js"), "run", "reconcile", "--workspace", f.ledger.workspacePath,
         "--run-id", run.run_id, "--probe-recipe", "rule_builder.probe_by_marker", "--cleanup-recipe", "rule_builder.cleanup_rule"],
@@ -309,7 +370,7 @@ test("a real SIGKILL with a write in flight is recoverable using the persisted o
     expect(site.exists()).toBe(true);
     const result = await reconcileRunWriteIntents({ ledger: f.ledger, runId: run.run_id,
       probeRecipeId: "rule_builder.probe_by_marker", cleanupRecipeId: "rule_builder.cleanup_rule" });
-    expect(result.reconciled[0]?.status).toBe("reconciled_exists");
+    expect(result.reconciled[0]?.status).toBe("reconciled_cleaned");
     expect(result.cleanup_ok).toBe(true);
     expect(site.exists()).toBe(false);
   } finally {
@@ -323,6 +384,9 @@ test("a real SIGKILL with a write in flight is recoverable using the persisted o
 test("SoM rejects missing node ancestry and rechecks the live coordinate before clicking", async ({ page }) => {
   await page.setContent('<div data-node-id="node"><button>Save</button></div>');
   const dir = mkdtempSync(join(tmpdir(), "green-proof-som-"));
+  for (const selector of [".missing", "div, button"]) {
+    await expect(captureSetOfMark(page, { outputPath: join(dir, "unused.png"), containerSelector: selector })).rejects.toThrow("exactly one container");
+  }
   const capture = await captureSetOfMark(page, { outputPath: join(dir, "marks.png") });
   const candidate = capture.candidates[0]!;
   const result = await resolveSomCandidate({ control: { control_id: "save", control_type: "button",
@@ -330,6 +394,12 @@ test("SoM rejects missing node ancestry and rechecks the live coordinate before 
     candidates: [{ ...candidate, ancestor_node_id: "" }], nodeId: "node", annotatedImagePath: capture.annotated_image_path,
     customResolver: () => ({ mark_id: candidate.mark_id, resolver_source: "fixture" }) });
   expect(result.resolved).toBe(false);
+  expect(result.model_calls).toBe(0);
+  const external = await resolveSomCandidate({ control: { control_id: "save", control_type: "button",
+    locator: { strategy: "testid", value: "save" }, strategy_tier: "tier1_semantic" }, candidates: [candidate],
+    annotatedImagePath: capture.annotated_image_path,
+    customResolver: Object.assign(() => null, { usesExternalModel: true }) });
+  expect(external.model_calls).toBe(1);
   await page.locator("button").evaluate(el => { el.textContent = "Cancel"; });
   await expect(clickSomCandidate(page, candidate)).rejects.toThrow("SOM_STALE_COORDINATES");
 });

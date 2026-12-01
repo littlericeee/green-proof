@@ -2,9 +2,9 @@ import { installOriginGuard } from "./origin-guard.js";
 import { buildLocatorFromSpec } from "./locator.js";
 import fs from "node:fs";
 import path from "node:path";
-import { chromium, type Browser, type BrowserContext, type Locator, type Page, type Request, type Response } from "@playwright/test";
-import { PolicyError } from "../types.js";
-import { resolveRunAuth, type RunAuthOptions } from "../auth/store.js";
+import { chromium, expect, type Browser, type BrowserContext, type Locator, type Page, type Request, type Response } from "@playwright/test";
+import { PolicyError, unresolvedIntentStatuses } from "../types.js";
+import { authFingerprint, resolveRunAuth, type RunAuthOptions } from "../auth/store.js";
 import {
   canonicalJson,
   computeControlMapDigest,
@@ -35,6 +35,7 @@ import {
   interpolateTemplate,
   recipeKind,
   requireRecipeKind,
+  supportsMarkerLookup,
   runRegisteredRecipe,
   type RecipeHandler
 } from "./recipes.js";
@@ -144,7 +145,6 @@ export async function executeApprovedPlan(options: ExecutePlanOptions): Promise<
   const { plan, scenario, controlMap } = structuredClone({ plan: options.plan, scenario: options.scenario, controlMap: options.controlMap });
   const storageState = resolveRunAuth(ledger, plan, options);
   const startedAt = new Date().toISOString();
-  const unresolved = ledger.listUnreconciledWriteIntents();
 
   const planValidation = validateContract("run-plan", plan);
   const scenarioValidation = validateContract("scenario", scenario);
@@ -172,7 +172,6 @@ export async function executeApprovedPlan(options: ExecutePlanOptions): Promise<
 
   // Pre-launch authorization & seal checks
   const preflightErrors: string[] = [];
-  if (unresolved.length) preflightErrors.push("Unreconciled write intents block new runs");
   if (!planValidation.valid) preflightErrors.push(`Invalid RunPlan: ${planValidation.errors.join("; ")}`);
   if (!scenarioValidation.valid) preflightErrors.push(`Invalid Scenario: ${scenarioValidation.errors.join("; ")}`);
   if (!mapValidation.valid) preflightErrors.push(`Invalid ControlMap: ${mapValidation.errors.join("; ")}`);
@@ -227,369 +226,398 @@ export async function executeApprovedPlan(options: ExecutePlanOptions): Promise<
     if (preflightErrors.length) throw new PolicyError(preflightErrors.join(" | "));
     evidenceDir = ledger.beginRun(initial, plan, options.authAlias !== undefined
       ? { authMode: "account_alias", authAlias: options.authAlias }
-      : { authMode: storageState ? "external_storage_state" : "none" });
+      : { authMode: storageState ? "external_storage_state" : "none",
+        fingerprint: storageState && authFingerprint(plan.target.base_url, storageState) });
   } catch (err) {
     if (!(err instanceof PolicyError)) throw err;
     return { ...initial, phase: "finalized", finished_at: new Date().toISOString(), overall_verdict: "BLOCKED",
       stop_reason: err.message, triage: { category: "unknown", summary: err.message } };
   }
-  const targetOrigin = new URL(plan.target.base_url).origin;
-  const recipeContext = { baseUrl: plan.target.base_url, runMarker: plan.run_marker, plan, vars: runtimeVars,
-    authCookies: storageState?.cookies };
-
-  // Phase: setup preconditions
-  let preflightFailure: string | undefined;
-
-  try {
-    for (const pre of scenario.preconditions) {
-      const out = await runRegisteredRecipe(
-        pre.recipe_id,
-        recipeContext,
-        pre.params,
-        customRecipes
-      );
-      if (!out.ok) {
-        preflightFailure = `Precondition '${pre.recipe_id}' failed: ${out.error ?? "unknown"}`;
-        break;
-      }
-      if (out.data) {
-        runtimeVars.seed = out.data;
-        if (typeof out.data.ruleId === "string") {
-          runtimeVars.rule_id = out.data.ruleId;
-          sameFlowVars.rule_id = out.data.ruleId;
-        }
-      }
-    }
-  } catch (err) {
-    preflightFailure = err instanceof Error ? err.message : String(err);
-  }
-
+  const heartbeat = setInterval(() => ledger.heartbeat(runId), 15_000).unref();
   const ownsBrowser = !options.browser;
   let browser: Browser | null = options.browser ?? null;
-  let stopReason: string | undefined = preflightFailure;
-  let crashedAfterSubmit = false;
   let context: BrowserContext | undefined;
+  try {
+    const targetOrigin = new URL(plan.target.base_url).origin;
+    const marker = initial.run_marker!;
+    recordBase.run_marker = marker;
+    runtimeVars.run_marker = marker;
+    const recipeContext = { baseUrl: plan.target.base_url, runMarker: marker, plan, vars: runtimeVars,
+      authCookies: storageState?.cookies };
 
-  if (!preflightFailure) {
+    function pendingIntent(stepId: string, key?: string, ordinal?: number): WriteIntentRecord {
+      const intent: WriteIntentRecord = { intent_id: `INT-${runId}-${stepId}${ordinal === undefined ? "" : "-" + ordinal}`,
+        step_id: stepId, run_marker: marker, record_key: key, status: "pending", created_at: new Date().toISOString() };
+      ledger.recordWriteIntent(runId, intent);
+      writeIntents.push(intent);
+      return intent;
+    }
+    function commitIntent(intent: WriteIntentRecord, key: unknown) {
+      if (key != null && ["string", "number"].includes(typeof key) && String(key).trim()) intent.record_key ??= String(key);
+      intent.status = scenario.cleanup.required ? "committed_pending_cleanup" : "committed";
+      intent.updated_at = new Date().toISOString();
+      ledger.recordWriteIntent(runId, intent);
+    }
+    // Phase: setup preconditions
+    let preflightFailure: string | undefined;
+
     try {
-      browser ??= await chromium.launch({ headless });
-      context = await browser.newContext({
-        viewport: { width: 1280, height: 800 },
-        serviceWorkers: "block",
-        storageState
-      }).catch(error => {
-        if (storageState) throw new Error("Could not initialize browser context with storageState");
-        throw error;
-      });
-      if (plan.authorization.scope_mode === "readonly_session" ||
-          (plan.allowed_writes.length === 0 && !scenario.sut_steps.some(step => step.is_write_action))) {
-        await context.routeWebSocket("**/*", socket => {
-          const url = new URL(socket.url());
-          unauthorizedWrites.push("WS " + url.origin + url.pathname);
-          socket.close();
-        });
-      }
-      const page = await context.newPage();
-
-      await installOriginGuard(context, page, targetOrigin, plan.allowed_writes, unauthorizedWrites);
-      page.on("console", (msg) => {
-        if (msg.type() === "error") consoleErrors.push(msg.text());
-      });
-      page.on("pageerror", (err) => {
-        consoleErrors.push(err.message);
-      });
-
-      // Passive network watch listener
-      const watches: NetworkWatchSpec[] = scenario.network_watches ?? [];
-      type StepCapture = { events: CapturedNetworkEvent[]; parses: Promise<void>[]; step: SutStep; deadline: number; error?: string };
-      let active: StepCapture | undefined;
-      const owners = new WeakMap<Request, StepCapture>();
-      page.on("request", request => { if (active) owners.set(request, active); });
-      page.on("response", response => {
-        if (!active) return;
-        const capture = active;
-        const owner = owners.get(response.request());
-        const step = capture.step;
-        const waitingFor = step.action === "wait_for_business_signal" &&
-          (!step.wait_signal || step.wait_signal.kind === "response_watch") ? step.wait_signal?.watch_id ?? step.watch_id : undefined;
-        for (const watch of watches) {
-          if (owner !== capture && waitingFor !== watch.watch_id) continue;
-          if (!matchesWatch(response, watch, targetOrigin)) continue;
-          const extracted: Record<string, unknown> = Object.create(null);
-          const url = new URL(response.url());
-          const event = { watch_id: watch.watch_id, method: watch.method, url: url.pathname + url.search,
-            status: response.status(), extracted_vars: extracted };
-          capture.events.push(event);
-          const list = capturedWatchEvents.get(watch.watch_id) ?? [];
-          list.push(event);
-          capturedWatchEvents.set(watch.watch_id, list);
-          if (watch.extract_vars && response.ok()) {
-            capture.parses.push(extractWatchedFields(response, watch.extract_vars, capture.deadline).then(
-              fields => { Object.assign(extracted, fields); },
-              (err: Error) => { capture.error = err.message; }
-            ));
-          }
-        }
-      });
-
-      const controlById = new Map(controlMap.controls.map((c) => [c.control_id, c]));
-
-      for (const step of scenario.sut_steps) {
-        const stepStart = performance.now();
-        const capture: StepCapture = { events: [], parses: [], step, deadline: stepStart + (step.timeout_ms ?? 8000) };
-        active = capture;
-
-        // Write-intent WAL BEFORE executing a write UI action
-        let activeIntent: WriteIntentRecord | undefined;
-        if (step.is_write_action) {
-          activeIntent = {
-            intent_id: `INT-${runId}-${step.step_id}`,
-            step_id: step.step_id,
-            record_key: String(runtimeVars.rule_id ?? plan.run_marker),
-            status: "pending",
-            created_at: new Date().toISOString()
-          };
-          writeIntents.push(activeIntent);
-          ledger.recordWriteIntent(runId, activeIntent);
-        }
-
-        const stepRecord = await executeSingleStep({
-          page,
-          step,
-          plan,
-          controlMap,
-          controlById,
-          runtimeVars,
-          evidenceDir,
-          somResolver,
-          testabilityDebt,
-          watches,
-          ownsRequest: request => owners.get(request) === capture,
-          capturedWatchEvents
-        });
-        modelCallsCount += stepRecord.modelCalls;
-        const shotPath = path.join(evidenceDir, `${step.step_id}.png`);
-        try {
-          await page.screenshot({ path: shotPath, scale: "css" });
-          stepRecord.record.screenshot_path = shotPath;
-          stepRecord.record.screenshot_sha256 = sha256Hex(fs.readFileSync(shotPath));
-        } catch {
-          // Page might be closed/unnavigated
-        }
-        active = undefined;
-        await Promise.allSettled(capture.parses);
-        if (capture.error) {
-          stepRecord.record.status = "FAIL";
-          stepRecord.record.error = capture.error;
-        }
-        stepRecord.record.duration_ms = Math.round(performance.now() - stepStart);
-        if (capture.events.length) stepRecord.record.network_events = capture.events;
-        for (const event of capture.events) {
-          Object.assign(sameFlowVars, event.extracted_vars);
-          Object.assign(runtimeVars, event.extracted_vars);
-        }
-        steps.push(stepRecord.record);
-
-        if (activeIntent) {
-          if (simulateCrashAfterSubmit && stepRecord.record.status === "PASS") {
-            // Simulate process crash right after submit before recording commit!
-            activeIntent.status = "submit_outcome_unknown";
-            activeIntent.updated_at = new Date().toISOString();
-            activeIntent.reconciliation_note =
-              "Simulated crash after UI submit before post-commit confirmation";
-            ledger.recordWriteIntent(runId, activeIntent);
-            crashedAfterSubmit = true;
-            stopReason = "SIMULATED_CRASH_AFTER_SUBMIT";
-            break;
-          }
-          const confirmations = capture.events.filter(event => event.watch_id === step.watch_id &&
-            !["GET", "HEAD", "OPTIONS"].includes(event.method));
-          const confirmed = stepRecord.record.status === "PASS" && confirmations.length > 0 &&
-            confirmations.every(event => event.status >= 200 && event.status < 300);
-          activeIntent.status = confirmed ? "committed" : "submit_outcome_unknown";
-          activeIntent.updated_at = new Date().toISOString();
-          if (!confirmed) activeIntent.reconciliation_note = "Write requires same-step 2xx write response evidence from watch_id";
-          ledger.recordWriteIntent(runId, activeIntent);
-          if (!confirmed) {
-            stopReason = stepRecord.record.error ?? activeIntent.reconciliation_note;
-            break;
-          }
-        }
-
-        if (stepRecord.record.status !== "PASS") {
-          stopReason = stepRecord.record.error ?? `Step ${step.step_id} failed`;
+      for (const [index, pre] of scenario.preconditions.entries()) {
+        const kind = recipeKind(pre.recipe_id, customRecipes);
+        if (!plan.allowed_recipes.includes(pre.recipe_id) || !kind || kind === "cleanup") throw new PolicyError("Setup recipe not authorized");
+        const intent = kind === "seed" ? pendingIntent("setup:" + pre.recipe_id, undefined, index) : undefined;
+        const out = await runRegisteredRecipe(
+          pre.recipe_id,
+          recipeContext,
+          pre.params,
+          customRecipes
+        );
+        if (!out.ok) {
+          preflightFailure = `Precondition '${pre.recipe_id}' failed: ${out.error ?? "unknown"}`;
           break;
         }
-      }
-
-      // Evaluate UI + Network assertions while page is still open (unless crashed)
-      if (!crashedAfterSubmit && !writeIntents.some(intent => intent.status === "submit_outcome_unknown")) {
-        for (const a of scenario.assertions) {
-          if (a.channel === "ui") {
-            const res = await evaluateUiAssertion(page, a, controlById, controlMap);
-            assertions.push(res);
-          } else if (a.channel === "network") {
-            const res = evaluateNetworkAssertion(a, capturedWatchEvents);
-            assertions.push(res);
+        if (intent) commitIntent(intent, out.data?.record_key ?? out.data?.ruleId ?? out.data?.id);
+        if (out.data) {
+          runtimeVars.seed = out.data;
+          if (typeof out.data.ruleId === "string") {
+            runtimeVars.rule_id = out.data.ruleId;
+            sameFlowVars.rule_id = out.data.ruleId;
           }
         }
       }
-
     } catch (err) {
-      stopReason = err instanceof Error ? err.message : String(err);
-    } finally {
-      await context?.close();
-      if (ownsBrowser && browser) {
-        await browser.close();
+      preflightFailure = err instanceof Error ? err.message : String(err);
+    }
+
+    let stopReason: string | undefined = preflightFailure;
+    let crashedAfterSubmit = false;
+
+    if (!preflightFailure) {
+      try {
+        browser ??= await chromium.launch({ headless });
+        context = await browser.newContext({
+          viewport: { width: 1280, height: 800 },
+          serviceWorkers: "block",
+          storageState
+        }).catch(error => {
+          if (storageState) throw new Error("Could not initialize browser context with storageState");
+          throw error;
+        });
+        const page = await context.newPage();
+        let writeWindow = false;
+        await installOriginGuard(context, page, targetOrigin, plan.allowed_writes, unauthorizedWrites, () => writeWindow);
+        page.on("console", (msg) => {
+          if (msg.type() === "error") consoleErrors.push(msg.text());
+        });
+        page.on("pageerror", (err) => {
+          consoleErrors.push(err.message);
+        });
+
+        // Passive network watch listener
+        const watches: NetworkWatchSpec[] = scenario.network_watches ?? [];
+        type StepCapture = { events: CapturedNetworkEvent[]; parses: Promise<void>[]; step: SutStep; deadline: number; error?: string };
+        let active: StepCapture | undefined;
+        const owners = new WeakMap<Request, StepCapture>();
+        page.on("request", request => { if (active) owners.set(request, active); });
+        page.on("response", response => {
+          if (!active) return;
+          const capture = active;
+          const owner = owners.get(response.request());
+          const step = capture.step;
+          const waitingFor = step.action === "wait_for_business_signal" &&
+            (!step.wait_signal || step.wait_signal.kind === "response_watch") ? step.wait_signal?.watch_id ?? step.watch_id : undefined;
+          for (const watch of watches) {
+            if (owner !== capture && waitingFor !== watch.watch_id) continue;
+            if (!matchesWatch(response, watch, targetOrigin)) continue;
+            const extracted: Record<string, unknown> = Object.create(null);
+            const url = new URL(response.url());
+            const event = { watch_id: watch.watch_id, method: watch.method, url: url.pathname + url.search,
+              status: response.status(), extracted_vars: extracted };
+            capture.events.push(event);
+            const list = capturedWatchEvents.get(watch.watch_id) ?? [];
+            list.push(event);
+            capturedWatchEvents.set(watch.watch_id, list);
+            if (watch.extract_vars && response.ok()) {
+              capture.parses.push(extractWatchedFields(response, watch.extract_vars, capture.deadline).then(
+                fields => { Object.assign(extracted, fields); },
+                (err: Error) => { capture.error = err.message; }
+              ));
+            }
+          }
+        });
+
+        const controlById = new Map(controlMap.controls.map((c) => [c.control_id, c]));
+
+        for (const step of scenario.sut_steps) {
+          const stepStart = performance.now();
+          const capture: StepCapture = { events: [], parses: [], step, deadline: stepStart + (step.timeout_ms ?? 8000) };
+          active = capture;
+
+          // Write-intent WAL BEFORE executing a write UI action
+          let activeIntent: WriteIntentRecord | undefined;
+          if (step.is_write_action) {
+            const key = getPathValue(runtimeVars.seed, "ruleId");
+            const useSeedKey = !scenario.cleanup.same_flow_var || scenario.cleanup.same_flow_var === "rule_id";
+            activeIntent = pendingIntent(step.step_id, useSeedKey && typeof key === "string" ? key : undefined);
+            writeWindow = true;
+          }
+
+          const stepRecord = await executeSingleStep({
+            page,
+            step,
+            plan,
+            controlMap,
+            controlById,
+            runtimeVars,
+            evidenceDir,
+            somResolver,
+            testabilityDebt,
+            watches,
+            ownsRequest: request => owners.get(request) === capture,
+            capturedWatchEvents
+          }).finally(() => { writeWindow = false; });
+          modelCallsCount += stepRecord.modelCalls;
+          const shotPath = path.join(evidenceDir, `${step.step_id}.png`);
+          try {
+            await page.screenshot({ path: shotPath, scale: "css" });
+            stepRecord.record.screenshot_path = shotPath;
+            stepRecord.record.screenshot_sha256 = sha256Hex(fs.readFileSync(shotPath));
+          } catch {
+            // Page might be closed/unnavigated
+          }
+          active = undefined;
+          await Promise.allSettled(capture.parses);
+          if (capture.error) {
+            stepRecord.record.status = "FAIL";
+            stepRecord.record.error = capture.error;
+          }
+          stepRecord.record.duration_ms = Math.round(performance.now() - stepStart);
+          if (capture.events.length) stepRecord.record.network_events = capture.events;
+          for (const event of capture.events) {
+            Object.assign(sameFlowVars, event.extracted_vars);
+            Object.assign(runtimeVars, event.extracted_vars);
+            runtimeVars.run_marker = marker;
+          }
+          steps.push(stepRecord.record);
+
+          if (activeIntent) {
+            if (simulateCrashAfterSubmit && stepRecord.record.status === "PASS") {
+              // Simulate process crash right after submit before recording commit!
+              activeIntent.status = "submit_outcome_unknown";
+              activeIntent.updated_at = new Date().toISOString();
+              activeIntent.reconciliation_note =
+                "Simulated crash after UI submit before post-commit confirmation";
+              ledger.recordWriteIntent(runId, activeIntent);
+              crashedAfterSubmit = true;
+              stopReason = "SIMULATED_CRASH_AFTER_SUBMIT";
+              break;
+            }
+            const confirmations = capture.events.filter(event => event.watch_id === step.watch_id &&
+              !["GET", "HEAD", "OPTIONS"].includes(event.method));
+            const confirmed = stepRecord.record.status === "PASS" && confirmations.length > 0 &&
+              confirmations.every(event => event.status >= 200 && event.status < 300);
+            if (confirmed) {
+              const fields = confirmations.at(-1)!.extracted_vars;
+              commitIntent(activeIntent, fields[scenario.cleanup.same_flow_var ?? "rule_id"] ?? fields.record_key ?? fields.rule_id ?? fields.id);
+            }
+            if (!confirmed) {
+              activeIntent.status = "submit_outcome_unknown";
+              activeIntent.updated_at = new Date().toISOString();
+              activeIntent.reconciliation_note = "Write requires same-step 2xx write response evidence from watch_id";
+              ledger.recordWriteIntent(runId, activeIntent);
+              stopReason = stepRecord.record.error ?? activeIntent.reconciliation_note;
+              break;
+            }
+          }
+
+          if (stepRecord.record.status !== "PASS") {
+            stopReason = stepRecord.record.error ?? `Step ${step.step_id} failed`;
+            break;
+          }
+        }
+
+        // Evaluate UI + Network assertions while page is still open (unless crashed)
+        if (!crashedAfterSubmit && !writeIntents.some(intent => intent.status === "submit_outcome_unknown")) {
+          for (const a of scenario.assertions) {
+            if (a.channel === "ui") {
+              const res = await evaluateUiAssertion(page, a, controlById, controlMap);
+              assertions.push(res);
+            } else if (a.channel === "network") {
+              const res = evaluateNetworkAssertion(a, capturedWatchEvents);
+              assertions.push(res);
+            }
+          }
+        }
+
+      } catch (err) {
+        stopReason = err instanceof Error ? err.message : String(err);
       }
     }
-  }
 
-  // Evaluate Backend assertions via read-only registered probes (same-flow correlated!)
-  const hasUnknownWrites = writeIntents.some(intent => ["pending", "submit_outcome_unknown"].includes(intent.status));
-  if (!preflightFailure && !hasUnknownWrites) {
-    for (const a of scenario.assertions) {
-      if (a.channel !== "backend") continue;
-      const sameFlowVal = a.same_flow_var ? sameFlowVars[a.same_flow_var] : undefined;
-      if (sameFlowVal === undefined || sameFlowVal === null || String(sameFlowVal).trim() === "") {
-        assertions.push({
-          assertion_id: a.assertion_id,
-          channel: "backend",
-          mandatory: a.mandatory,
-          status: "UNVERIFIED",
-          expected: a.expected,
-          reason: `Missing same_flow_var '${a.same_flow_var ?? "unknown"}' from this run attempt; cannot prove backend truth`
-        });
-        continue;
-      }
-
-      try {
-        requireRecipeKind(a.probe_recipe!, "readonly_probe", customRecipes);
-        const probeOut = await runRegisteredRecipe(
-          a.probe_recipe!,
-          { ...recipeContext, sameFlowKey: sameFlowVal, sameFlowVarName: a.same_flow_var },
-          a.probe_params ?? {},
-          customRecipes
-        );
-        if (!probeOut.ok || !probeOut.data) {
+    // Evaluate Backend assertions via read-only registered probes (same-flow correlated!)
+    const hasUnknownWrites = writeIntents.some(intent => ["pending", "submit_outcome_unknown"].includes(intent.status));
+    if (!preflightFailure && !hasUnknownWrites) {
+      for (const a of scenario.assertions) {
+        if (a.channel !== "backend") continue;
+        const sameFlowVal = a.same_flow_var ? sameFlowVars[a.same_flow_var] : undefined;
+        if (sameFlowVal === undefined || sameFlowVal === null || String(sameFlowVal).trim() === "") {
           assertions.push({
             assertion_id: a.assertion_id,
             channel: "backend",
             mandatory: a.mandatory,
-            status: "FAIL",
+            status: "UNVERIFIED",
             expected: a.expected,
-            actual: probeOut.error,
-            same_flow_key: String(sameFlowVal),
-            reason: probeOut.error ?? "Backend read-only probe failed"
+            reason: `Missing same_flow_var '${a.same_flow_var ?? "unknown"}' from this run attempt; cannot prove backend truth`
           });
-        } else {
-          const actualVal = a.field_path ? getPathValue(probeOut.data, a.field_path) : probeOut.data;
-          const identityMatches = a.probe_recipe !== "rule_builder.probe_condition" || probeOut.data.conditionId === sameFlowVal;
-          const ok = identityMatches && compareExpected(a.comparator, a.expected, actualVal);
+          continue;
+        }
+
+        try {
+          requireRecipeKind(a.probe_recipe!, "readonly_probe", customRecipes);
+          if (context) recipeContext.authCookies = await context.cookies();
+          const probeOut = await runRegisteredRecipe(
+            a.probe_recipe!,
+            { ...recipeContext, sameFlowKey: sameFlowVal, sameFlowVarName: a.same_flow_var },
+            a.probe_params ?? {},
+            customRecipes
+          );
+          if (!probeOut.ok || !probeOut.data) {
+            assertions.push({
+              assertion_id: a.assertion_id,
+              channel: "backend",
+              mandatory: a.mandatory,
+              status: "FAIL",
+              expected: a.expected,
+              actual: probeOut.error,
+              same_flow_key: String(sameFlowVal),
+              reason: probeOut.error ?? "Backend read-only probe failed"
+            });
+          } else {
+            const actualVal = a.field_path ? getPathValue(probeOut.data, a.field_path) : probeOut.data;
+            const identityMatches = a.probe_recipe !== "rule_builder.probe_condition" || probeOut.data.conditionId === sameFlowVal;
+            const ok = identityMatches && compareExpected(a.comparator, a.expected, actualVal);
+            assertions.push({
+              assertion_id: a.assertion_id,
+              channel: "backend",
+              mandatory: a.mandatory,
+              status: ok ? "PASS" : "FAIL",
+              expected: a.expected,
+              actual: actualVal,
+              same_flow_key: String(sameFlowVal),
+              reason: ok
+                ? `Backend readback matched for ${a.same_flow_var}=${String(sameFlowVal)}`
+                : `Backend persistence mismatch for ${a.same_flow_var}=${String(sameFlowVal)}`
+            });
+          }
+        } catch (err) {
           assertions.push({
             assertion_id: a.assertion_id,
             channel: "backend",
             mandatory: a.mandatory,
-            status: ok ? "PASS" : "FAIL",
+            status: "BLOCKED",
             expected: a.expected,
-            actual: actualVal,
             same_flow_key: String(sameFlowVal),
-            reason: ok
-              ? `Backend readback matched for ${a.same_flow_var}=${String(sameFlowVal)}`
-              : `Backend persistence mismatch for ${a.same_flow_var}=${String(sameFlowVal)}`
+            reason: err instanceof Error ? err.message : String(err)
           });
         }
-      } catch (err) {
-        assertions.push({
-          assertion_id: a.assertion_id,
-          channel: "backend",
-          mandatory: a.mandatory,
+      }
+    }
+
+    // Preserve unconfirmed writes for the read-only reconciliation probe.
+    const cleanupKey = sameFlowVars[scenario.cleanup.same_flow_var ?? "rule_id"] ?? runtimeVars.rule_id;
+    if (scenario.cleanup.required && cleanupKey != null && String(cleanupKey).trim() && !hasUnknownWrites) {
+      if (!plan.cleanup_authorized) {
+        cleanupResult = {
+          required: true,
+          executed: false,
           status: "BLOCKED",
-          expected: a.expected,
-          same_flow_key: String(sameFlowVal),
-          reason: err instanceof Error ? err.message : String(err)
-        });
+          note: "Cleanup not authorized in RunPlan"
+        };
+      } else if (scenario.cleanup.recipe_id) {
+        try {
+          requireRecipeKind(scenario.cleanup.recipe_id, "cleanup", customRecipes);
+          if (context) recipeContext.authCookies = await context.cookies();
+          const out = await runRegisteredRecipe(
+            scenario.cleanup.recipe_id,
+            recipeContext,
+            { ...scenario.cleanup.params, ruleId: cleanupKey },
+            customRecipes
+          );
+          cleanupResult = {
+            required: true,
+            executed: true,
+            status: out.ok ? "PASS" : "FAIL",
+            cleaned_records: out.ok ? [String(cleanupKey)] : [],
+            ...(out.error ? { note: out.error } : {})
+          };
+        } catch (err) {
+          cleanupResult = {
+            required: true,
+            executed: true,
+            status: "FAIL",
+            note: err instanceof Error ? err.message : String(err)
+          };
+        }
       }
     }
-  }
 
-  // Preserve unconfirmed writes for the read-only reconciliation probe.
-  const cleanupKey = sameFlowVars[scenario.cleanup.same_flow_var ?? "rule_id"] ?? runtimeVars.rule_id;
-  if (scenario.cleanup.required && cleanupKey != null && String(cleanupKey).trim() && !hasUnknownWrites) {
-    if (!plan.cleanup_authorized) {
-      cleanupResult = {
-        required: true,
-        executed: false,
-        status: "BLOCKED",
-        note: "Cleanup not authorized in RunPlan"
-      };
-    } else if (scenario.cleanup.recipe_id) {
-      try {
-        requireRecipeKind(scenario.cleanup.recipe_id, "cleanup", customRecipes);
-        const out = await runRegisteredRecipe(
-          scenario.cleanup.recipe_id,
-          recipeContext,
-          { ...scenario.cleanup.params, ruleId: cleanupKey },
-          customRecipes
-        );
-        cleanupResult = {
-          required: true,
-          executed: true,
-          status: out.ok ? "PASS" : "FAIL",
-          cleaned_records: out.ok ? [String(cleanupKey)] : [],
-          ...(out.error ? { note: out.error } : {})
-        };
-      } catch (err) {
-        cleanupResult = {
-          required: true,
-          executed: true,
-          status: "FAIL",
-          note: err instanceof Error ? err.message : String(err)
-        };
-      }
+    for (const intent of writeIntents.filter(i => i.status === "committed_pending_cleanup")) {
+      if (cleanupResult.status === "PASS" && intent.record_key && cleanupResult.cleaned_records?.includes(intent.record_key)) {
+        intent.status = "committed";
+        intent.cleanup_status = "cleaned";
+      } else if (cleanupResult.status === "FAIL") intent.cleanup_status = "failed";
+      intent.updated_at = new Date().toISOString();
+      ledger.recordWriteIntent(runId, intent);
+    }
+    await context?.close();
+    context = undefined;
+    // Final deterministic verdict from single-source-of-truth policy verifier
+    const verdict = evaluateRunVerdict({
+      scenario,
+      scenarioSha256: plan.scenario_ref.scenario_sha256,
+      steps,
+      assertions,
+      cleanupResult,
+      writeIntents,
+      sameFlowVars,
+      unauthorizedWritesDetected: unauthorizedWrites.length > 0 || steps.some(step => step.error?.includes("Navigation outside target origin")),
+      ...(preflightFailure || (!steps.length && stopReason) ? { preflightError: preflightFailure ?? stopReason } : {})
+    });
+
+    const record: RunRecordContract = {
+      ...recordBase,
+      phase: "finalized",
+      finished_at: new Date().toISOString(),
+      ...(stopReason ? { stop_reason: stopReason } : {}),
+      model_calls_count: modelCallsCount,
+      same_flow_vars: sameFlowVars,
+      console_errors: consoleErrors,
+      write_intents: writeIntents,
+      steps,
+      assertions: verdict.assertions,
+      cleanup_result: cleanupResult,
+      tamper_checks: verdict.tamper_checks,
+      triage: verdict.triage,
+      testability_debt: testabilityDebt,
+      overall_verdict: verdict.overall_verdict,
+      release_gate_eligible: verdict.release_gate_eligible
+    };
+
+    ledger.saveRunRecord(record);
+
+    // Only confirmed reproducible product failures enter Bug Ledger!
+    if (record.overall_verdict === "FAIL" && record.triage.category === "product") {
+      ledger.upsertBugFromRun(record, `${scenario.scenario_id}: ${record.triage.summary}`);
+    }
+
+    return record;
+  } finally {
+    try { await context?.close(); }
+    finally {
+      try { if (ownsBrowser && browser) await browser.close(); }
+      finally { clearInterval(heartbeat); ledger.releaseRun(runId); }
     }
   }
-
-  // Final deterministic verdict from single-source-of-truth policy verifier
-  const verdict = evaluateRunVerdict({
-    scenario,
-    scenarioSha256: plan.scenario_ref.scenario_sha256,
-    steps,
-    assertions,
-    cleanupResult,
-    writeIntents,
-    sameFlowVars,
-    unauthorizedWritesDetected: unauthorizedWrites.length > 0 || steps.some(step => step.error?.includes("Navigation outside target origin")),
-    ...(preflightFailure || (!steps.length && stopReason) ? { preflightError: preflightFailure ?? stopReason } : {})
-  });
-
-  const record: RunRecordContract = {
-    ...recordBase,
-    phase: "finalized",
-    finished_at: new Date().toISOString(),
-    ...(stopReason ? { stop_reason: stopReason } : {}),
-    model_calls_count: modelCallsCount,
-    same_flow_vars: sameFlowVars,
-    console_errors: consoleErrors,
-    write_intents: writeIntents,
-    steps,
-    assertions: verdict.assertions,
-    cleanup_result: cleanupResult,
-    tamper_checks: verdict.tamper_checks,
-    triage: verdict.triage,
-    testability_debt: testabilityDebt,
-    overall_verdict: verdict.overall_verdict,
-    release_gate_eligible: verdict.release_gate_eligible
-  };
-
-  ledger.saveRunRecord(record);
-
-  // Only confirmed reproducible product failures enter Bug Ledger!
-  if (record.overall_verdict === "FAIL" && record.triage.category === "product") {
-    ledger.upsertBugFromRun(record, `${scenario.scenario_id}: ${record.triage.summary}`);
-  }
-
-  return record;
 }
 
 async function executeSingleStep(params: {
@@ -694,6 +722,12 @@ async function executeSingleStep(params: {
         }
       } else {
         throw new Error("Missing or unsupported business signal");
+      }
+      if (sig?.expected_text !== undefined) {
+        const control = controlById.get(sig.control_id ?? step.control_id ?? "");
+        if (!control) throw new Error("LOCATOR_FAILED: expected_text requires a registered control");
+        const loc = buildLocatorFromSpec(resolveScopeRoot(page, control, controlMap, sig.node_id ?? step.node_id), control.locator);
+        await expect(loc).toContainText(sig.expected_text, { timeout: remaining() });
       }
       baseRecord.must_use_ui_verified = true;
       baseRecord.grounding_mode = "tier1_semantic";
@@ -895,7 +929,7 @@ async function evaluateUiAssertion(
     const scope = resolveScopeRoot(page, ctrl, map, a.node_id);
     const loc = buildLocatorFromSpec(scope, ctrl.locator);
     if (a.comparator === "exists") {
-      const present = (await loc.count()) > 0 && await loc.first().isVisible().catch(() => false);
+      const present = (await loc.filter({ visible: true }).count()) > 0;
       return { assertion_id: a.assertion_id, channel: "ui", mandatory: a.mandatory, expected: a.expected,
         actual: present, status: present === Boolean(a.expected) ? "PASS" : "FAIL" };
     }
@@ -978,6 +1012,7 @@ export async function reconcileRunWriteIntents(params: RunAuthOptions & {
 }): Promise<{
   run_id: string;
   reconciled: WriteIntentRecord[];
+  cleanup_required: boolean;
   cleanup_executed: boolean;
   cleanup_ok: boolean;
 }> {
@@ -985,19 +1020,38 @@ export async function reconcileRunWriteIntents(params: RunAuthOptions & {
   if (!run) throw new Error(`Run not found: ${params.runId}`);
   const snapshot = params.ledger.getRunSnapshot(run);
   const plan = snapshot?.plan;
-  if (!plan || plan.plan_id !== run.plan_id || computeRunPlanDigest(plan) !== run.plan_sha256
+  // Older digests did not bind authorization policy. Recovery needs a matching
+  // policy explicitly reapproved under the new digest before using that snapshot.
+  let legacyApproved = false;
+  if (snapshot && plan && !snapshot.effectiveMarker) {
+    const { plan_sha256, authorization, ...legacyBody } = plan;
+    const approved = params.ledger.getRunPlan(plan.plan_id);
+    legacyApproved = sha256Hex(canonicalJson(legacyBody)) === run.plan_sha256 && !!approved?.authorization.approved &&
+      approved.plan_sha256 === computeRunPlanDigest(approved) && approved.plan_sha256 === computeRunPlanDigest(plan);
+  }
+  if (!plan || !snapshot || plan.plan_id !== run.plan_id || (!legacyApproved && computeRunPlanDigest(plan) !== run.plan_sha256)
       || (plan.plan_sha256 !== undefined && plan.plan_sha256 !== run.plan_sha256)) {
     throw new PolicyError("Missing or mismatched immutable run plan snapshot");
   }
   const { ledger, runId, probeRecipeId, cleanupRecipeId, customRecipes } = params;
   const authAlias = params.authAlias ?? (params.useAccountAuth ? plan.account_alias : undefined);
-  const auth = resolveRunAuth(ledger, plan, { ...params, authAlias });
+  if (!["account_alias", "external_storage_state", "none"].includes(String(snapshot.authMode))) {
+    throw new PolicyError("Unverified reconciliation identity");
+  }
+  let auth: ReturnType<typeof resolveRunAuth>;
+  try { auth = resolveRunAuth(ledger, plan, { ...params, authAlias }); }
+  catch { throw new PolicyError("Cannot verify the supplied reconciliation credentials"); }
   if ((snapshot.authMode === "account_alias" || snapshot.authMode === "external_storage_state") && !auth) {
     throw new PolicyError("Authenticated run requires matching auth credentials for reconciliation; pass --use-account-auth or --auth-alias");
   }
-  if (snapshot.authMode === "account_alias" && snapshot.authAlias !== null && authAlias !== snapshot.authAlias) {
+  if (snapshot.authMode === "account_alias" && (!snapshot.authAlias || authAlias !== snapshot.authAlias)) {
     throw new PolicyError("Reconciliation requires the original run's auth alias");
   }
+  if (snapshot.authMode === "external_storage_state" && (!auth || authAlias || !snapshot.fingerprint ||
+      snapshot.fingerprint !== authFingerprint(plan.target.base_url, auth))) {
+    throw new PolicyError("Reconciliation requires the original target-origin session identity");
+  }
+  if (snapshot.authMode === "none" && auth) throw new PolicyError("Unverified reconciliation identity");
   requireRecipeKind(probeRecipeId, "readonly_probe", customRecipes);
   if (cleanupRecipeId) {
     requireRecipeKind(cleanupRecipeId, "cleanup", customRecipes);
@@ -1005,43 +1059,87 @@ export async function reconcileRunWriteIntents(params: RunAuthOptions & {
       throw new PolicyError("Cleanup not authorized by original plan");
     }
   }
-  const cleanup = new Map<string, WriteIntentRecord[]>();
-  const context = (key: string) => ({ baseUrl: plan.target.base_url, runMarker: plan.run_marker, plan,
-    vars: { rule_id: key, run_marker: plan.run_marker }, authCookies: auth?.cookies });
-  for (const intent of ledger.getWriteIntents(runId)) {
-    if (intent.status === "pending" || intent.status === "submit_outcome_unknown") {
-      const probe = await runRegisteredRecipe(probeRecipeId, context(intent.record_key),
-        { ruleId: intent.record_key, runMarker: plan.run_marker }, customRecipes);
-      if (!probe.ok || typeof probe.data?.exists !== "boolean") {
-        throw new Error(`Read-only probe must return a boolean exists for ${intent.intent_id}: ${probe.error ?? "invalid response"}`);
-      }
-      intent.status = probe.data.exists ? "reconciled_exists" : "reconciled_absent";
-      intent.updated_at = new Date().toISOString();
-      intent.reconciliation_note = `Read-only probe returned exists=${probe.data.exists}`;
-      ledger.recordWriteIntent(runId, intent);
-    }
-    if (intent.status === "reconciled_exists" && intent.cleanup_status !== "cleaned") {
-      const group = cleanup.get(intent.record_key) ?? [];
-      group.push(intent);
-      cleanup.set(intent.record_key, group);
-    }
+  if (!plan.allowed_recipes.includes(probeRecipeId)) throw new PolicyError("Probe not authorized by original plan");
+  const marker = snapshot.effectiveMarker ?? plan.run_marker;
+  if (snapshot.effectiveMarker && (marker !== run.run_marker ||
+      ledger.getWriteIntents(runId).some(i => i.run_marker !== undefined && i.run_marker !== marker))) {
+    throw new PolicyError("Reconciliation marker disagrees with the admitted run");
   }
-
-  let cleanupOk = true;
-  if (cleanupRecipeId) {
-    for (const [key, group] of cleanup) {
-      let ok = false;
-      try {
-        const result = await runRegisteredRecipe(cleanupRecipeId, context(key), { ruleId: key }, customRecipes);
-        ok = result.ok;
-      } catch { /* Persist failure so this record can be retried. */ }
-      if (!ok) cleanupOk = false;
-      for (const intent of group) {
-        ledger.recordWriteIntent(runId, { ...intent, updated_at: new Date().toISOString(), cleanup_status: ok ? "cleaned" : "failed" });
+  const scenario = ledger.getVerifiedSealedScenario(run.scenario_id, run.scenario_version);
+  if (!scenario?.sealed || scenario.sealed.scenario_sha256 !== run.scenario_sha256) throw new PolicyError("Missing sealed reconciliation scenario");
+  const required = scenario.cleanup.required;
+  if (snapshot.cleanupRequired !== undefined && snapshot.cleanupRequired !== required) {
+    throw new PolicyError("Cleanup obligation disagrees with the sealed scenario");
+  }
+  if (required && cleanupRecipeId && cleanupRecipeId !== scenario.cleanup.recipe_id) throw new PolicyError("Cleanup differs from sealed recipe");
+  ledger.beginReconciliation(runId, plan, marker);
+  const heartbeat = setInterval(() => ledger.heartbeat(runId), 15_000).unref();
+  try {
+    const cleanup = new Map<string, WriteIntentRecord[]>();
+    const context = (key?: string | null) => ({ baseUrl: plan.target.base_url, runMarker: marker, plan,
+      vars: { rule_id: key, run_marker: marker }, authCookies: auth?.cookies });
+    let cleanupOk = true;
+    let unprovenMarker = false;
+    for (const intent of ledger.getWriteIntents(runId)) {
+      if (intent.status === "pending" || intent.status === "submit_outcome_unknown" ||
+          (["committed_pending_cleanup", "reconciled_exists_pending_cleanup"].includes(intent.status) && !intent.record_key)) {
+        const byMarker = !intent.record_key;
+        const probe = byMarker && !supportsMarkerLookup(probeRecipeId, customRecipes) ? undefined :
+          await runRegisteredRecipe(probeRecipeId, context(intent.record_key),
+            { ruleId: intent.record_key, runMarker: marker, setup: intent.step_id.startsWith("setup:") }, customRecipes)
+            .catch(error => ({ ok: false, data: undefined, error: String(error) }));
+        if (byMarker && (!probe?.ok || typeof probe.data?.exists !== "boolean")) {
+          ledger.recordWriteIntent(runId, { ...intent, status: intent.status === "reconciled_exists_pending_cleanup" ? intent.status : "submit_outcome_unknown",
+            updated_at: new Date().toISOString(),
+            reconciliation_note: "Cannot verify the record by its run marker" });
+          cleanupOk = false;
+          unprovenMarker = true;
+          continue;
+        }
+        if (!probe?.ok || typeof probe.data?.exists !== "boolean") {
+          throw new Error(`Read-only probe must return a boolean exists for ${intent.intent_id}: ${probe?.error ?? "invalid response"}`);
+        }
+        if (byMarker && probe.data.exists && typeof probe.data.record_key === "string" && probe.data.record_key.trim()) intent.record_key = probe.data.record_key;
+        intent.status = probe.data.exists ? required ? "reconciled_exists_pending_cleanup" : "reconciled_exists" : "reconciled_absent";
+        intent.updated_at = new Date().toISOString();
+        intent.reconciliation_note = `Read-only probe returned exists=${probe.data.exists}`;
+        ledger.recordWriteIntent(runId, intent);
+        if (required && probe.data.exists && !intent.record_key) {
+          cleanupOk = false;
+          unprovenMarker = true;
+        }
+      }
+      if (intent.record_key && ["committed_pending_cleanup", "reconciled_exists_pending_cleanup", "reconciled_exists"].includes(intent.status) &&
+          intent.cleanup_status !== "cleaned") {
+        if (required && !cleanupRecipeId) {
+          cleanupOk = false;
+          ledger.recordWriteIntent(runId, { ...intent, status: "reconciled_exists_pending_cleanup" });
+        }
+        const group = cleanup.get(intent.record_key) ?? [];
+        group.push(intent);
+        cleanup.set(intent.record_key, group);
       }
     }
-  }
 
-  return { run_id: runId, reconciled: ledger.getWriteIntents(runId),
-    cleanup_executed: !!cleanupRecipeId && cleanup.size > 0, cleanup_ok: cleanupOk };
+    let cleanupExecuted = false;
+    if (cleanupRecipeId && !unprovenMarker) {
+      for (const [key, group] of cleanup) {
+        cleanupExecuted = true;
+        let ok = false;
+        try {
+          const result = await runRegisteredRecipe(cleanupRecipeId, context(key), { ...scenario.cleanup.params, ruleId: key }, customRecipes);
+          ok = result.ok;
+        } catch { /* Persist failure so this record can be retried. */ }
+        if (!ok) cleanupOk = false;
+        for (const intent of group) {
+          ledger.recordWriteIntent(runId, { ...intent, status: ok ? "reconciled_cleaned" : required ? "reconciled_exists_pending_cleanup" : "reconciled_exists",
+            updated_at: new Date().toISOString(), cleanup_status: ok ? "cleaned" : "failed" });
+        }
+      }
+    }
+
+    const reconciled = ledger.getWriteIntents(runId);
+    return { run_id: runId, reconciled, cleanup_required: required, cleanup_executed: cleanupExecuted,
+      cleanup_ok: cleanupOk && !reconciled.some(intent => unresolvedIntentStatuses.includes(intent.status)) };
+  } finally { clearInterval(heartbeat); ledger.releaseRun(runId); }
 }

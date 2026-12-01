@@ -26,8 +26,8 @@ export function buildHooksConfig(nodeBin: string, scriptPath: string): Record<st
   return {
     SessionStart: [{ hooks: [{ type: "command", command: cmd("session-start") }] }],
     UserPromptSubmit: [{ hooks: [{ type: "command", command: cmd("user-prompt") }] }],
-    PreToolUse: [{ matcher: "Bash|Write|Edit", hooks: [{ type: "command", command: cmd("pre-tool-use") }] }],
-    PostToolUse: [{ matcher: "Bash|Write|Edit", hooks: [{ type: "command", command: cmd("post-tool-use") }] }],
+    PreToolUse: [{ matcher: "Bash|Write|Edit|MultiEdit|NotebookEdit|write_file|edit_file|replace_file_content|run_command|shell|exec_command|shell_command|multi_replace_file_content|create_file", hooks: [{ type: "command", command: cmd("pre-tool-use") }] }],
+    PostToolUse: [{ matcher: "Bash|Write|Edit|MultiEdit|NotebookEdit|write_file|edit_file|replace_file_content|run_command|shell|exec_command|shell_command|multi_replace_file_content|create_file", hooks: [{ type: "command", command: cmd("post-tool-use") }] }],
     PreCompact: [{ hooks: [{ type: "command", command: cmd("pre-compact") }] }],
     Stop: [{ hooks: [{ type: "command", command: cmd("stop") }] }],
     SessionEnd: [{ hooks: [{ type: "command", command: cmd("session-end") }] }]
@@ -40,7 +40,7 @@ export function installHooks(options: {
   projectDir?: string;
   dryRun?: boolean;
   nodeBin?: string;
-}): { target_file: string; backup_file?: string; dry_run: boolean; config: Record<string, unknown> } {
+}) {
   const nodeBin = options.nodeBin ?? process.execPath;
   const scriptPath = resolveHookEntryScript();
   const baseDir = options.scope === "user" ? os.homedir() : path.resolve(options.projectDir ?? process.cwd());
@@ -75,8 +75,9 @@ export function installHooks(options: {
   }
   merged.hooks = hooks;
 
+  const summary = { host: options.host, scope: options.scope, target_path: targetFile, events_updated: Object.keys(newHooks) };
   if (options.dryRun) {
-    return { target_file: targetFile, dry_run: true, config: merged };
+    return { ...summary, dry_run: true, backup_path: undefined };
   }
 
   fs.mkdirSync(path.dirname(targetFile), { recursive: true });
@@ -86,5 +87,5 @@ export function installHooks(options: {
     if (!fs.existsSync(backupFile)) fs.copyFileSync(targetFile, backupFile, fs.constants.COPYFILE_EXCL);
   }
   fs.writeFileSync(targetFile, `${JSON.stringify(merged, null, 2)}\n`, "utf8");
-  return { target_file: targetFile, ...(backupFile ? { backup_file: backupFile } : {}), dry_run: false, config: merged };
+  return { ...summary, backup_path: backupFile, dry_run: false };
 }

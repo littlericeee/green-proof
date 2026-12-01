@@ -14,10 +14,58 @@ import { computeControlMapDigest, computeRunPlanDigest, sealScenario, validateCo
 import { WorkspaceLedger } from "../../src/storage/ledger.js";
 import type { DiscoverMapResult, ScenarioContract } from "../../src/types.js";
 import { approveExport } from "../export-plan.js";
+import { createSandboxRunPlan } from "../../examples/rule-builder/fixtures.js";
 
 const execute = promisify(execFile);
 const require = createRequire(import.meta.url);
 const workspace = () => mkdtempSync(join(tmpdir(), "gp-discover-export-"));
+
+test("run exec and standalone specs agree on negative visibility, expected wait text and watched 503 responses", async () => {
+  test.setTimeout(180_000);
+  const site = await serve((req, res) => {
+    if (req.url === "/health") { res.writeHead(503); res.end(); return; }
+    res.setHeader("content-type", "text/html");
+    res.end(`<div data-testid="duplicate" hidden>Hidden</div><div data-testid="duplicate">Visible</div>
+      <button data-testid="status" onclick="fetch('/health')">Waiting</button>
+      ${req.url === "/ready" ? '<script>setTimeout(() => document.querySelector("button").textContent = "Ready", 250)</script>' : ""}`);
+  });
+  const ws = workspace();
+  const ledger = new WorkspaceLedger(ws);
+  try {
+    const map = createRuleBuilderControlMap({});
+    map.controls = ["duplicate", "status"].map(id => ({ control_id: id, control_type: "text", strategy_tier: "tier1_semantic",
+      locator: { strategy: "testid", value: id } }));
+    ledger.saveControlMap(map);
+    for (const name of ["duplicate", "waiting", "ready", "unavailable"]) {
+      const scenario = sealScenario({ contract_version: "1.0.0", scenario_id: "CHECK_" + name.toUpperCase(), version: 1,
+        title: name, business_intent: "Verify UI and captured network evidence", coverage_mode: "ui", route: "/", preconditions: [],
+        cleanup: { required: false }, network_watches: [{ watch_id: "health", method: "GET", url_pattern: "^/health$" }],
+        sut_steps: [{ step_id: "S01", action: "navigate", url_path: "/" + name, must_use_ui: true },
+          ...(name === "waiting" || name === "ready" ? [{ step_id: "S02", action: "wait_for_business_signal" as const, must_use_ui: true as const,
+            timeout_ms: 1000, wait_signal: { kind: "control_visible" as const, control_id: "status", expected_text: "Ready" } }] :
+            name === "unavailable" ? [{ step_id: "S02", action: "click_control" as const, control_id: "status", watch_id: "health",
+              must_use_ui: true as const }] : [])],
+        assertions: [{ assertion_id: "A01", mandatory: true, channel: "ui", control_id: name === "duplicate" ? "duplicate" : "status",
+          comparator: "exists", expected: name !== "duplicate" }] });
+      ledger.saveSealedScenario(scenario);
+      const plan = createSandboxRunPlan({ scenario, map, baseUrl: site.url, buildId: map.build_id, runMarker: "verify-mark",
+        planId: "PLAN-" + name.toUpperCase(), evidenceDir: "evidence" });
+      ledger.saveRunPlan(plan);
+      let output: unknown;
+      const code = await runCli(["run", "exec", "--plan-id", plan.plan_id, "--workspace", ws], result => { output = result; });
+      expect(code, JSON.stringify(output)).toBe(name === "ready" ? 0 : name === "unavailable" ? 11 : 12);
+      await cli("spec", "export", "--workspace", ws, "--scenario-id", scenario.scenario_id, "--map-id", map.map_id,
+        "--out", join(ws, name + ".spec.ts"), "--base-url", site.url);
+    }
+    symlinkSync(resolve("node_modules"), join(ws, "node_modules"), "junction");
+    const result = await execute(process.execPath, [require.resolve("@playwright/test/cli"), "test", "--workers=1", "--reporter=list"],
+      { cwd: ws }).then(v => ({ code: 0, stdout: v.stdout }), (e: { code: number; stdout: string }) => e);
+    expect(result.code).toBe(1);
+    expect(result.stdout).toContain("3 failed");
+    expect(result.stdout).toContain("1 passed");
+    for (const name of ["duplicate", "waiting", "unavailable"]) expect(result.stdout).toMatch(new RegExp("✘.*" + name + ".spec.ts"));
+  } finally { ledger.close(); await site.close(); }
+});
 
 async function cli<T>(...args: string[]): Promise<T> {
   let result: unknown;
@@ -175,7 +223,7 @@ test("SoM capture blocks mutations, foreign documents, sockets and service worke
   });
   try {
     const capture = await cli<{ blocked_requests: string[]; candidates: { dom_snippet: string }[] }>(
-      "som", "capture", "--url", site.url, "--output", join(ws, "view.png"));
+      "som", "capture", "--workspace", ws, "--url", site.url, "--output", join(ws, "view.png"));
     expect(capture.blocked_requests).toEqual(expect.arrayContaining(["POST " + site.url + "/mutate", "GET " + foreign.url + "/jump"]));
     expect(hits).toEqual([]);
     const snippets = capture.candidates.map(c => c.dom_snippet).join(" ");

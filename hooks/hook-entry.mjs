@@ -58,13 +58,56 @@ function readWorkspaceContext(wsDir) {
       const { DatabaseSync } = process.getBuiltinModule("node:sqlite");
       db = new DatabaseSync(dbPath, { readOnly: true });
       hasUnreconciled = !!db.prepare(
-        "SELECT 1 FROM write_intents WHERE status IN ('pending', 'submit_outcome_unknown') LIMIT 1"
+        "SELECT 1 FROM write_intents WHERE status IN ('pending', 'submit_outcome_unknown', 'reconciled_exists_pending_cleanup', 'committed_pending_cleanup') LIMIT 1"
       ).get();
     } catch {
       hasUnreconciled = true;
     } finally { db?.close(); }
   }
   return { summary: summary.slice(0, 1800), hasUnreconciled };
+}
+
+const protectedPath = /(?:^|[\\/])(?:specs[\\/].+\.spec\.json|state\.sqlite(?:-wal|-shm|-journal)?)$/i;
+const protectedInScript = /(?:\bspecs[\\/][^'"\n]+\.spec\.json|\bstate\.sqlite\b)/i;
+const editTools = /^(?:write|edit|multiedit|notebookedit|write_file|edit_file|replace_file_content|multi_replace_file_content|create_file)$/i;
+const shellTools = /^(?:bash|shell|run_command|shell_command|exec_command)$/i;
+
+function commands(command) {
+  // Keep quoted arguments together. Operators delimit separate shell commands.
+  const tokens = command.match(/(?:[^\s;&|<>"']+|"[^"]*"|'[^']*')+|>>?|<<?|&&|\|\||[;\n|&]/g) ?? [];
+  const groups = [[]];
+  for (const token of tokens) {
+    if (/^(?:&&|\|\||[;\n|&])$/.test(token)) groups.push([]);
+    else groups.at(-1).push(token.replace(/["']/g, ""));
+  }
+  return groups.filter(words => words.length);
+}
+
+function changesProtectedFile(words) {
+  const [program, ...args] = words;
+  if (!program) return false;
+  const name = path.basename(program).toLowerCase();
+  if (words.some((word, i) => /^>>?$/.test(word) && protectedPath.test(words[i + 1] ?? ""))) return true;
+  if (!args.some(arg => protectedPath.test(arg) || protectedInScript.test(arg))) return false;
+  if (name === "cp") return protectedPath.test(args.at(-1) ?? "") || args.some(arg => /^(?:-t|--target-directory)/.test(arg));
+  if (["rm", "mv", "tee", "truncate", "unlink", "del", "remove-item", "set-content", "out-file"].includes(name)) return true;
+  if (name === "sed") return args.some(arg => /^-(?:[^-]*i|-in-place)/.test(arg));
+  if (["sudo", "env", "command"].includes(name) && args.length) return changesProtectedFile(args.filter(arg => !arg.startsWith("-") && !/^\w+=/.test(arg)));
+  if (/^(?:node|python[\d.]*|ruby|perl|sqlite3|sh|bash|pwsh|powershell)$/.test(name)) {
+    return /write|append|unlink|rename|truncate|remove|open\s*\(.*['"]?[wax]\b|insert|update|delete|drop|alter|replace|\b(?:rm|mv|cp|tee)\b|>/i.test(args.join(" "));
+  }
+  return false;
+}
+
+function startsRun(words) {
+  const [program, ...args] = words;
+  const name = path.basename(program ?? "").toLowerCase();
+  const entry = name === "green-proof" ? -1 :
+    name === "node" ? args.findIndex(arg => /(?:^|[\\/])cli\.js$/.test(arg)) :
+    name === "npx" ? args.findIndex(arg => /(?:^|[\\/])green-proof(?:@[^\s]+)?$/.test(arg)) :
+    name === "npm" && args[0] === "run" && args[1] === "cli" ? 1 : -2;
+  if (entry < 0 && name !== "green-proof") return false;
+  return args.some((arg, i) => i > entry && arg === "run" && args[i + 1] === "exec");
 }
 
 function main() {
@@ -86,23 +129,26 @@ function main() {
   const ctx = readWorkspaceContext(wsDir);
 
   if (args.event === "pre-tool-use") {
-    const serialized = JSON.stringify(payload);
-    // Block modifying sealed scenario contracts directly!
-    if (/specs\/[^"'\s]+\.spec\.json/i.test(serialized) && /(write|edit|sed|rm|mv|overwrite)/i.test(serialized)) {
+    const tool = payload.tool_name ?? "";
+    const input = payload.tool_input ?? {};
+    const shell = shellTools.test(tool) && typeof input.command === "string" ? commands(input.command) : [];
+    const editing = editTools.test(tool) && [input.file_path, input.path, input.notebook_path, input.TargetFile, input.target_file, input.filename, input.filePath, input.targetPath, input.target_file_path]
+      .some(file => typeof file === "string" && protectedPath.test(file));
+    if (editing || shell.some(changesProtectedFile)) {
       process.stdout.write(
         JSON.stringify({
           hookSpecificOutput: {
             hookEventName: "PreToolUse",
             permissionDecision: "deny",
             permissionDecisionReason:
-              "Green Proof guardrail: sealed scenarios (specs/*.spec.json) are immutable. Create a new version (vN+1) with review instead of editing sealed expectations."
+              "Green Proof guardrail: sealed scenarios and the SQLite ledger are protected. Create a new version (vN+1) with review instead of editing sealed expectations."
           }
         }) + "\n"
       );
       return;
     }
     // Block starting a new run while unreconciled crash write intents remain!
-    if (ctx.hasUnreconciled && /green-proof\s+run\s+exec/i.test(serialized)) {
+    if (ctx.hasUnreconciled && shell.some(startsRun)) {
       process.stdout.write(
         JSON.stringify({
           hookSpecificOutput: {

@@ -20,7 +20,7 @@ type RecipeKind = "seed" | "readonly_probe" | "cleanup";
 export type RecipeHandler = ((
   ctx: RecipeContext,
   params: Record<string, unknown>
-) => Promise<RecipeOutput>) & { kind?: RecipeKind };
+) => Promise<RecipeOutput>) & { kind?: RecipeKind; supportsMarkerLookup?: boolean };
 
 const builtinKinds = {
   "rule_builder.seed_draft_rule": "seed",
@@ -33,6 +33,10 @@ const builtinKinds = {
 export function recipeKind(id: string, custom: Record<string, RecipeHandler>): RecipeKind | undefined {
   if (Object.hasOwn(builtinKinds, id)) return builtinKinds[id as keyof typeof builtinKinds];
   return Object.hasOwn(custom, id) ? custom[id]?.kind : undefined;
+}
+
+export function supportsMarkerLookup(id: string, custom: Record<string, RecipeHandler> = {}) {
+  return Object.hasOwn(custom, id) ? custom[id]?.supportsMarkerLookup === true : id === "rule_builder.probe_by_marker";
 }
 
 export function requireRecipeKind(id: string, kind: RecipeKind, custom: Record<string, RecipeHandler> = {}): void {
@@ -104,7 +108,8 @@ export function probeIdentityBinding(path: string, sameFlowVarName: string | und
 
 const builtinRecipes: Record<keyof typeof builtinKinds, RecipeHandler> = {
   "rule_builder.seed_draft_rule": async (ctx, params) => {
-    const ruleId = typeof params.ruleId === "string" ? params.ruleId : `rule-${ctx.runMarker}`;
+    const prefix = typeof params.ruleId === "string" ? params.ruleId : "rule";
+    const ruleId = params.ruleId && ctx.plan.authorization.scope_mode !== "sandbox_fixed" ? prefix : `${prefix}-${ctx.runMarker}`;
     const res = await fetchForRecipe(ctx, `${ctx.baseUrl}/api/fixtures/seed`, {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -135,7 +140,7 @@ const builtinRecipes: Record<keyof typeof builtinKinds, RecipeHandler> = {
       conditions: Array<Record<string, unknown>>;
     };
     const cond = rule.conditions.find((c) => c.conditionId === conditionId);
-    if (!cond) {
+    if (rule.ruleId !== ruleId || !cond || (cond.runMarker !== undefined && cond.runMarker !== ctx.runMarker)) {
       return { ok: false, error: `Condition '${conditionId}' not found in rule '${ruleId}'` };
     }
     return {
@@ -150,14 +155,24 @@ const builtinRecipes: Record<keyof typeof builtinKinds, RecipeHandler> = {
 
   "rule_builder.probe_by_marker": async (ctx, params) => {
     const ruleId = String(params.ruleId ?? getPathValue(ctx.vars, "seed.ruleId") ?? ctx.vars.rule_id ?? "");
-    const marker = String(params.runMarker ?? ctx.runMarker);
+    const marker = ctx.runMarker;
+    if (params.runMarker !== undefined && params.runMarker !== marker) return { ok: false, error: "Marker does not match this run" };
     if (!ruleId) {
-      return { ok: false, error: "Missing ruleId for crash reconciliation probe" };
+      const response = await fetchForRecipe(ctx, ctx.baseUrl + "/api/rules?runMarker=" + encodeURIComponent(marker), { method: "GET" });
+      if (!response.ok) return { ok: false, error: "Marker lookup unavailable" };
+      const result = await response.json();
+      if (result?.runMarker !== marker || !Array.isArray(result.records) || result.records.length > 1 ||
+          result.records.some((r: Record<string, unknown>) => r?.runMarker !== marker || typeof r.ruleId !== "string" || !r.ruleId)) {
+        return { ok: false, error: "Marker lookup did not return an authoritative unique record" };
+      }
+      if (ctx.sameFlowKey !== undefined) return { ok: false, error: "Backend assertion requires a correlated record key" };
+      return { ok: true, data: { exists: result.records.length === 1, record_key: result.records[0]?.ruleId } };
     }
     const res = await fetchForRecipe(ctx, `${ctx.baseUrl}/api/rules/${encodeURIComponent(ruleId)}`, {
       method: "GET"
     });
     if (res.status === 404) {
+      if (ctx.sameFlowKey !== undefined) return { ok: false, error: "No record matches the same-flow key" };
       return { ok: true, data: { exists: false, matched_conditions: [] } };
     }
     if (!res.ok) {
@@ -165,16 +180,25 @@ const builtinRecipes: Record<keyof typeof builtinKinds, RecipeHandler> = {
     }
     const rule = (await res.json()) as {
       ruleId: string;
+      runMarker?: string;
       version: number;
       conditions: Array<Record<string, unknown>>;
     };
-    const matched = rule.conditions.filter(
+    let matched = rule.conditions.filter(
       (c) => c.runMarker === marker && !String(c.conditionId ?? "").startsWith("cond-seed-")
     );
+    if (rule.ruleId !== ruleId || (rule.runMarker !== undefined && rule.runMarker !== marker)) {
+      return { ok: false, error: "Rule identity does not match this run" };
+    }
+    if (ctx.sameFlowKey !== undefined) {
+      matched = matched.filter(c => c.conditionId === ctx.sameFlowKey || marker === ctx.sameFlowKey || ruleId === ctx.sameFlowKey);
+      if (!matched.length) return { ok: false, error: "No marker match for the same-flow key" };
+    }
+    if (params.setup === true && rule.runMarker !== marker) return { ok: false, error: "Setup marker is unverified" };
     return {
       ok: true,
       data: {
-        exists: matched.length > 0,
+        exists: params.setup === true || matched.length > 0,
         matched_conditions: matched,
         ruleVersion: rule.version
       }

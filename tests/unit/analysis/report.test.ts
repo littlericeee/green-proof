@@ -1,5 +1,6 @@
+import { sha256Hex } from "../../../src/contracts/validator.js";
 import assert from "node:assert/strict";
-import { mkdtempSync, unlinkSync, writeFileSync } from "node:fs";
+import { mkdtempSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -81,23 +82,41 @@ test("embeds raster screenshots and SoM annotations as offline data URIs on requ
       runs: [makeRun({
         steps: [
           {
-            ...run.steps[0]!, screenshot_path: plain, grounding_mode: "tier3_som_visual",
+            ...run.steps[0]!, screenshot_sha256: sha256Hex(bytes), screenshot_path: plain, grounding_mode: "tier3_som_visual",
             som_trace: {
               mark_id: 4, candidates_count: 7, annotated_image_path: annotated,
-              annotated_image_sha256: scenarioHash, resolver_source: "fixture"
+              annotated_image_sha256: sha256Hex(bytes), resolver_source: "fixture"
             }
           },
           { ...run.steps[0]!, step_id: "missing", screenshot_path: join(dir, "missing.png") }
         ]
       })]
     });
-    const html = generateReportBundle({ ...data, embed_screenshots_as_data_uri: true }).html;
+    const html = generateReportBundle({ ...data, evidenceDirectory: () => dir, embed_screenshots_as_data_uri: true }).html;
     assert.equal(html.split(`data:image/png;base64,${bytes.toString("base64")}`).length - 1, 2);
     assert.ok(html.includes(plain) && html.includes(annotated) && html.includes("missing.png"));
     assert.doesNotMatch(generateReportBundle(data).html, /<img\b/);
+    const outside = mkdtempSync(join(tmpdir(), "green-proof-other-run-"));
+    const link = join(dir, "link.png");
+    symlinkSync(plain, link);
+    for (const [file, root, digest] of [[plain, outside, sha256Hex(bytes)], [link, dir, sha256Hex(bytes)], [plain, dir, scenarioHash]] as const) {
+      const unsafe = makeRun({ steps: [{ ...run.steps[0]!, screenshot_path: file, screenshot_sha256: digest }] });
+      assert.doesNotMatch(generateReportBundle({ ...data, runs: [unsafe], evidenceDirectory: () => root,
+        embed_screenshots_as_data_uri: true }).html, /<img\b/);
+    }
+    unlinkSync(link);
   } finally {
     unlinkSync(annotated);
     unlinkSync(plain);
+  }
+});
+
+test("a failed latest run and a failed mandatory UI assertion both close the report gate", () => {
+  for (const run of [makeRun({ overall_verdict: "FAIL", release_gate_eligible: false }),
+    makeRun({ assertions: [{ assertion_id: "check", mandatory: true, channel: "ui", status: "FAIL" }] })]) {
+    const report = generateReportBundle(input({ runs: [run] }));
+    assert.doesNotMatch(report.html, /Green lock · Checks verified/);
+    assert.match(report.html, /Green lock · Attention required/);
   }
 });
 

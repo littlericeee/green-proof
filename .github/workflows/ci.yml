@@ -21,4 +21,16 @@ jobs:
       - run: npm run test:unit
       - run: npm run test:e2e
       - run: node --no-warnings dist/src/cli.js sanitize-check .
-      - run: npm pack --dry-run
+      - name: Pack release tarball
+        run: npm pack --pack-destination "$RUNNER_TEMP"
+      - name: Verify an external consumer installation
+        working-directory: ${{ runner.temp }}
+        run: |
+          consumer_dir=$(mktemp -d)
+          cd "$consumer_dir"
+          npm init -y
+          npm install --no-audit --no-fund "$RUNNER_TEMP"/green-proof-*.tgz
+          npx --no-install green-proof --help
+          npx --no-install green-proof doctor
+          npx --no-install green-proof validate --kind scenario node_modules/green-proof/examples/packaging.scenario.json
+          npx --no-install green-proof hook session-start </dev/null

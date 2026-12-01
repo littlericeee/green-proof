@@ -1,6 +1,5 @@
 import { inferIconKind } from "./icon-kind.js";
-import fs from "node:fs";
-import path from "node:path";
+import { atomicWriteFile } from "../storage/ledger.js";
 import type { Page } from "@playwright/test";
 import { sha256Hex } from "../contracts/validator.js";
 import type { ControlBinding, SomCandidate } from "../types.js";
@@ -11,12 +10,12 @@ export interface SomCaptureResult {
   candidates: SomCandidate[];
 }
 
-export type SomResolverFn = (context: {
+export type SomResolverFn = ((context: {
   control: ControlBinding;
   nodeId?: string;
   candidates: SomCandidate[];
   annotatedImagePath: string;
-}) => Promise<{ mark_id: number; resolver_source: string } | null> | { mark_id: number; resolver_source: string } | null;
+}) => Promise<{ mark_id: number; resolver_source: string } | null> | { mark_id: number; resolver_source: string } | null) & { usesExternalModel?: boolean };
 
 export interface SomResolutionResult {
   resolved: boolean;
@@ -34,18 +33,18 @@ export async function captureSetOfMark(
   page: Page,
   options: {
     outputPath: string;
+    validateOutputPath?: (file: string) => string;
     containerSelector?: string;
     maxCandidates?: number;
   }
 ): Promise<SomCaptureResult> {
   const maxCandidates = options.maxCandidates ?? 32;
-  fs.mkdirSync(path.dirname(options.outputPath), { recursive: true });
 
   const candidates = await page.evaluate(
     ({ containerSelector, maxCount }) => {
-      const root: ParentNode = containerSelector
-        ? document.querySelector(containerSelector) ?? document
-        : document;
+      const containers = containerSelector === undefined ? undefined : document.querySelectorAll(containerSelector);
+      if (containers && containers.length !== 1) throw new Error("LOCATOR_FAILED: SoM requires exactly one container");
+      const root: ParentNode = containers?.[0] ?? document;
 
       const nodes = Array.from(
         root.querySelectorAll<HTMLElement>(
@@ -167,15 +166,16 @@ export async function captureSetOfMark(
     { containerSelector: options.containerSelector, maxCount: maxCandidates }
   );
 
+  let imageBytes: Buffer;
   try {
-    await page.screenshot({ path: options.outputPath, scale: "css" });
+    imageBytes = await page.screenshot({ type: "png", scale: "css" });
+    atomicWriteFile(options.validateOutputPath?.(options.outputPath) ?? options.outputPath, imageBytes);
   } finally {
     await page.evaluate(() => {
       document.getElementById("__gp_som_overlay")?.remove();
     });
   }
 
-  const imageBytes = fs.readFileSync(options.outputPath);
   const annotated_image_sha256 = sha256Hex(imageBytes);
 
   return {
@@ -206,18 +206,20 @@ export async function resolveSomCandidate(params: {
   }
 
   if (customResolver) {
-    const picked = await customResolver({
-      control: structuredClone(control),
-      nodeId,
-      candidates: structuredClone(candidates),
-      annotatedImagePath
-    });
+    const calls = customResolver.usesExternalModel === true ? 1 : 0;
+    let picked: Awaited<ReturnType<SomResolverFn>>;
+    try {
+      picked = await customResolver({ control: structuredClone(control), nodeId,
+        candidates: structuredClone(candidates), annotatedImagePath });
+    } catch {
+      return { resolved: false, resolver_source: "custom_som_resolver", reason: "SOM_REJECTED: resolver failed", model_calls: calls };
+    }
     if (!picked) {
       return {
         resolved: false,
         resolver_source: "custom_som_resolver",
         reason: "SOM_REJECTED: resolver declined to select an ambiguous candidate",
-        model_calls: 1
+        model_calls: calls
       };
     }
     const found = candidates.find((c) => c.mark_id === picked.mark_id);
@@ -226,7 +228,7 @@ export async function resolveSomCandidate(params: {
         resolved: false,
         resolver_source: picked.resolver_source,
         reason: `SOM_REJECTED: selected mark_id #${picked.mark_id} does not exist`,
-        model_calls: 1
+        model_calls: calls
       };
     }
     if (nodeId && found.ancestor_node_id !== nodeId) {
@@ -234,14 +236,14 @@ export async function resolveSomCandidate(params: {
         resolved: false,
         resolver_source: picked.resolver_source,
         reason: `SOM_WRONG_NODE_REJECTED: mark #${found.mark_id} belongs to '${found.ancestor_node_id}', expected '${nodeId}'`,
-        model_calls: 1
+        model_calls: calls
       };
     }
     return {
       resolved: true,
       candidate: found,
       resolver_source: picked.resolver_source,
-      model_calls: 1
+      model_calls: calls
     };
   }
 
@@ -262,7 +264,7 @@ export async function resolveSomCandidate(params: {
       resolved: false,
       resolver_source: "builtin_som_anchor",
       reason: `ZERO_MATCH: no SoM candidate matched control '${control.control_id}' (node='${nodeId ?? "*"}', icon='${expectedIcon ?? "any"}')`,
-      model_calls: 1
+      model_calls: 0
     };
   }
   if (pool.length > 1) {
@@ -270,7 +272,7 @@ export async function resolveSomCandidate(params: {
       resolved: false,
       resolver_source: "builtin_som_anchor",
       reason: `AMBIGUOUS_MULTI_MATCH: ${pool.length} SoM candidates matched control '${control.control_id}' (marks: ${pool.map((c) => `#${c.mark_id}`).join(", ")})`,
-      model_calls: 1
+      model_calls: 0
     };
   }
 
@@ -278,7 +280,7 @@ export async function resolveSomCandidate(params: {
     resolved: true,
     candidate: pool[0]!,
     resolver_source: "builtin_som_anchor",
-    model_calls: 1
+    model_calls: 0
   };
 }
 
