@@ -63,7 +63,7 @@ export GREEN_PROOF_WORKSPACE=/path/to/external-workspace
      - `green-proof explore open --workspace <ws> --url <url> [--auth-alias <alias>] [--read-policy <file>] [--strict-same-origin] [--strict-redaction]`
      - `green-proof explore snapshot --workspace <ws> --session <id> [--scope <ref>] [--cursor <c>]`
      - `green-proof explore act --workspace <ws> --session <id> --snapshot <rev> --action <select_tab|expand|open_panel|dismiss_panel|scroll|click|filter> --request-id <req> [--ref <eN> | --mark-id <n>] [--value <text>]`
-     - `green-proof explore som --workspace <ws> --session <id> --snapshot <rev> [--scope <ref>]` (privacy-cropped overlay on the live page)
+     - `green-proof explore som --workspace <ws> --session <id> --snapshot <rev> [--scope <ref>]` (isolated blank-page render of approved marks only)
      - `green-proof explore export --workspace <ws> --session <id> --snapshot <rev> [--register]`
      - `green-proof explore close --workspace <ws> --session <id>`
    - **Static read-only BFS crawl** (fast link crawl with post-deduplication control budgeting):
@@ -78,8 +78,8 @@ export GREEN_PROOF_WORKSPACE=/path/to/external-workspace
    - Obtain explicit user approval, then record: `green-proof plan approve --workspace <ws> --plan-id <PLAN-ID> --approver <name> --plan-sha256 <SHA256>`.
    - Query active pitfalls first: `green-proof pitfall query --workspace <ws> --route <route> --q "<keywords>"`.
    - Execute: `green-proof run exec --workspace <ws> --plan-id <PLAN-ID> --run-id <RUN-ID>` (pass `--use-account-auth` or matching `--auth-alias` for authenticated plans; `--storage-state` only for `sandbox_fixed` / `readonly_session`; `--proposal-id <REP-ID>` to test a candidate repair).
-   - Standalone SoM overlay capture (requires external `--workspace` outside Git repos, bounded navigation wait): `green-proof som capture --workspace <ws> --url <URL> --output <ws/shot.png> [--manifest-out <ws/som.json>] [--auth-alias <alias>]`.
-   - Crash or failed-cleanup recovery: `green-proof run reconcile --workspace <ws> --run-id <RUN-ID> --probe-recipe <readonly-probe> [--cleanup-recipe <cleanup-recipe>] [--use-account-auth | --auth-alias <alias>]`.
+   - Standalone SoM overlay capture (requires external `--workspace` outside Git repos, rejects managed ledger/auth/spec paths, enforces `.png`/`.json` extensions, bounded navigation wait): `green-proof som capture --workspace <ws> --url <URL> --output <ws/shot.png> [--manifest-out <ws/som.json>] [--auth-alias <alias>]`.
+   - Crash or failed-cleanup recovery: `green-proof run reconcile --workspace <ws> --run-id <RUN-ID> --probe-recipe <readonly-probe> [--cleanup-recipe <cleanup-recipe>] [--use-account-auth | --auth-alias <alias> | --storage-state <path>] [--rebind-legacy-auth]`.
 6. **Triage & controlled repair**:
    - `product`: record in Bug ledger; locator repair is FORBIDDEN.
    - `environment`: fix target environment; do not touch locators.

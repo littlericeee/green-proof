@@ -70,8 +70,8 @@ green-proof auth delete --workspace <ws> --alias staging-admin
 ```
 
 Select at most one auth flag on `explore open`, `map discover`, `som capture`, `run exec`, or `run reconcile`:
-- `--auth-alias <alias>` (in-memory validated load; on `run exec`/`run reconcile`, must match `plan.account_alias`)
-- `--storage-state <path>` (validated external file; on `run exec`/`run reconcile`, allowed only for `sandbox_fixed` or `readonly_session` plans)
+- `--auth-alias <alias>` (in-memory validated load; on `run exec`/`run reconcile`, must match `plan.account_alias` AND verify the stored `auth_fingerprint` so overwriting an alias via `auth import` cannot delete another account's records)
+- `--storage-state <path>` (validated external file; on `run exec`/`run reconcile`, allowed only for `sandbox_fixed` or `readonly_session` plans; for migrated pre-v0.2.1 runs lacking a stored fingerprint, pass explicit `--rebind-legacy-auth` once with a valid target-origin state file to bind it)
 - `--use-account-auth` (`run exec`/`run reconcile` — loads `<workspace>/auth/<plan.account_alias>.json` for browser UI and same-origin HTTP recipes, excluding cross-site partitioned cookies; refreshes live browser cookies before post-step HTTP probes and cleanup)
 
 ## 3. Zero-Dependency Per-Module PRD Index (`prd`)
@@ -108,7 +108,7 @@ Copy and adapt validated starter files shipped in `templates/`:
 Built-in generic REST recipes (identical implementation in both `run exec` and exported `.spec.ts`):
 - **`http.seed_json_post`** (`preconditions`, `seed` kind): posts an interpolated JSON object `body` to relative `path`, validates origin + normalized tenant base path + `allowed_writes` + `allowed_recipes`, extracts optional `record_key_field` and `extract_vars`, and records a `pending` write intent before sending.
 - **`http.readonly_json_probe`** (`assertions` & `run reconcile`, `readonly_probe` kind): same-origin GET JSON readback bound to `same_flow_var` via path interpolation or `identity_field`.
-- **`http.cleanup_delete`** (`cleanup` & `run reconcile`, `cleanup` kind): requires `cleanup_authorized: true`, `allowed_recipes`, `allowed_writes`, and a resolved per-record identifier slot in `path` (preventing collection-wide deletes). Accepts `2xx` (and `404` only when `allow_404: true` is explicitly set).
+- **`http.cleanup_delete`** (`cleanup` & `run reconcile`, `cleanup` kind): requires `cleanup_authorized: true`, `allowed_recipes`, `allowed_writes`, and a resolved per-record identifier slot in `path` (preventing collection-wide deletes). Accepts synchronous completion (`200` or `204`, plus `404` only when `allow_404: true` is explicitly set); HTTP `202 Accepted` keeps cleanup pending rather than marking records cleaned.
 
 ## 6. Deterministic Standalone `.spec.ts` Export (`spec export`)
 

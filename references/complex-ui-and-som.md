@@ -13,8 +13,8 @@
 
 ## Standalone SoM capture (`som capture`) vs live exploration SoM (`explore som`)
 
-- **`green-proof som capture`**: Requires `--workspace <ws>` outside Git repositories, validates realpath containment for `--output` and `--manifest-out`, blocks writes/WebSockets/cross-origin navigations, and uses bounded `domcontentloaded` + 1500ms `networkidle` navigation waiting so pages with analytics beacons or long-polling never stall.
-- **`green-proof explore som`**: Captures directly on the live explored page without relaunching a browser or re-navigating. Clips the screenshot to the approved scope/container, masks all unapproved pixels outside the scope (preventing PII outside the target panel from leaking into PNG pixels), writes server-managed `explore/<session_id>/som-<rev>.png` + `som-<rev>.json`, and validates `--mark-id` clicks through both live `elementFromPoint` and the read-only action guard.
+- **`green-proof som capture`**: Requires `--workspace <ws>` outside Git repositories, rejects managed ledger directories and reserved workspace files (such as `state.sqlite`, `auth/`, `specs/`, `plans/`, `runs/`), enforces `.png` / `.json` extensions and distinct real paths, blocks writes/WebSockets/cross-origin navigations, and uses bounded `domcontentloaded` + 1500ms `networkidle` navigation waiting so pages with analytics beacons or long-polling never stall.
+- **`green-proof explore som`**: Captures directly on the live explored page without relaunching a browser or re-navigating. Extracts only approved control geometry, sanitized SVG icon shapes, and approved redacted labels, then renders the PNG onto an **isolated blank browser page** (`src/runner/private-som.ts`) so zero target-DOM pixels or CSS-overridden private text can ever bleed into the image. Writes server-managed `explore/<session_id>/som-<rev>.png` + `som-<rev>.json`, and validates `--mark-id` clicks through both live `elementFromPoint` and the read-only action guard.
 
 ## Network-anchored async waiting and same-flow correlation
 

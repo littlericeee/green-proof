@@ -2,7 +2,7 @@
 
 ## Requirements
 
-- Node.js `>=22.5.0` (uses built-in `node:sqlite` with FTS5 — no native C++ addons required)
+- Node.js `>=22.13.0` (uses built-in `node:sqlite` with FTS5 — no native C++ addons required)
 - Playwright Chromium (`npx playwright install chromium`)
 
 ## Local development checks

@@ -135,7 +135,7 @@ Measured across all 6 RuleForge variants on independent `dev` (9 runs) and `hold
 | Deterministic / built-in local visual model calls | **0** / **0** | **0** / **0** | **0** / **0** |
 | P50 E2E latency | 1,450 ms | 1,635 ms | 1,561 ms |
 
-Automated verification covers 196 unit tests and 37 live Chromium Playwright E2E tests, 0 sanitization findings, plus an offline consumer tarball installation smoke check in CI.
+Automated verification covers 201 unit tests and 44 live Chromium Playwright E2E tests, 0 sanitization findings, plus an offline consumer tarball installation smoke check in CI.
 
 ## Installation
 
